@@ -1,6 +1,6 @@
 # FireFly Roadmap
 
-基线：v0.12.0。目标：在 v1.0 API 冻结前补齐协议一致性、安全边界、项目脚手架与生产化验证。
+基线：v1.0.0（2026-12-08 完成 API 冻结）。v0.12.0 阶段的目标是在 v1.0 API 冻结前补齐协议一致性、安全边界、项目脚手架与生产化验证。
 范围依据：[开发文档](../Raku-WebFramework-可行性分析.md) 的 M0～M5 与风险登记册。
 
 ## 一、对照开发文档的完成情况
@@ -13,7 +13,7 @@
 | M4 JSON-RPC + MCP | 已完成 | 批量 / 通知 / 错误码、MCP 工具资源提示词、Streamable HTTP、WebSocket 传输、WS Origin 校验与安全边界、JSON-RPC / MCP HTTP 协议一致性 | 0.2.0～0.10.0 |
 | M5 工程化 | 已完成 | 示例应用、CI 双平台、bench / soak 脚本、README、`firefly new` 项目生成器与部署模板、发布文档 | 0.3.0～0.12.0 |
 
-协议一致性测试已在 0.10.0 完成（`t/21`、`t/22`）；Origin 校验与 WebSocket 安全边界在 0.9.0 完成；项目生成器与部署模板在 0.11.0 完成（`firefly new`、`t/23`）；生产化与发布准备在 0.12.0 完成（长连接指标与优雅停机、`t/24`、`t/25`、`bench/soak.raku`、`CHANGELOG.md`、`docs/RELEASE.md`）。
+协议一致性测试已在 0.10.0 完成（`t/21`、`t/22`）；Origin 校验与 WebSocket 安全边界在 0.9.0 完成；项目生成器与部署模板在 0.11.0 完成（`firefly new`、`t/23`）；生产化与发布准备在 0.12.0 完成（长连接指标与优雅停机、`t/24`、`t/25`、`bench/soak.raku`、`CHANGELOG.md`、`docs/RELEASE.md`）。v1.0.0 完成 API 冻结：`provides` 与 `lib/` 一致、全量测试（含 `t/21` / `t/22`）通过、干净前缀 `zef install` 验证通过；承诺面见 `docs/RELEASE.md` 第 5 节。
 
 ## 二、下一步优先级
 
@@ -30,7 +30,7 @@
 - WebSocket `Origin` 校验：`origin-whitelist` 白名单，默认关闭（不配置即不校验）。
 - 入站消息大小上限：`max-message-size`，超限按 1009 关闭，协议错误按 1002 关闭。
 - MCP WS 会话数上限：`max-sessions`，超限握手前返回 503。
-- 待补：文档明确默认绑定 `127.0.0.1`、反向代理下的头部信任边界、DNS rebinding 提示。
+- 已完成：README「安全提示」明确默认绑定 `127.0.0.1`、反向代理头部（`X-Forwarded-*` / `Forwarded`）默认不信任、DNS rebinding 提示。
 
 ### P1 生产化（0.12.0 已完成）
 
@@ -60,12 +60,15 @@
 | v0.10.0 | 已完成：协议一致性 | `t/21` JSON-RPC 官方向量、`t/22` MCP Streamable HTTP 规范清单；HTTP 增加 Origin 校验、版本头、SSE 事件 id/续传、`allow-delete` / 405、严格 Content-Type |
 | v0.11.0 | 已完成：项目脚手架与部署模板 | `firefly new` 生成标准项目（应用模块、启动脚本、静态页、自有测试、README、.gitignore、systemd / nginx 样例）；`t/23-generate` 覆盖生成、校验、`--force` 与生成物编译 |
 | v0.12.0 | 已完成：生产化与发布准备 | 长连接指标与优雅停机、`t/24` / `t/25`、`bench/soak.raku`、基准结论表、`CHANGELOG.md`、`docs/RELEASE.md`（含 `zef install` 验证与 API 冻结清单） |
-| v1.0.0 | API 冻结 | SemVer 1.0 兼容承诺，冻结清单全部通过 |
+| v0.12.1 | 已完成：Linux 压缩兼容性 | gzip 改用 `compress2` 封装，修复 zlib-ng 下 `deflateInit2` / `inflateInit2` 返回 -2 |
+| v0.12.2 | 已完成：测试稳定性 | `t/06` GET 推送子测试不依赖心跳与推送帧的到达顺序 |
+| v0.12.3 | 已完成：测试稳定性 | `t/12` 在 Linux 改用系统 `gzip -dc`，避免原生 `inflate` 偶发终止测试进程 |
+| v1.0.0 | 已完成：API 冻结（2026-12-08） | 承诺面按 SemVer 管理；冻结检查全部通过（provides / 全量测试 / 干净前缀安装） |
 | v1.1.0 | 可选协议 | gRPC-Web / GraphQL 适配（按实际需求触发） |
 
 ## 四、需要拍板的决策
 
-1. **性能目标**：单进程 RPS 与 p99 的具体数值，决定 M0 的 Go/No-Go 判定。当前实测参考（Windows + Rakudo/MoarVM，oha `-z 8s -c 20`）：`GET /` 3380 rps / p99 68.81ms，`GET /json` 3200 / 69.33ms，`GET /users/{id:int}` 3200 / 75.40ms；Cro::HTTP::Router 原生对照为 2012~2195 rps。**目标值待拍板**，确定后在 README 基准表补充“目标 / 实测 / 是否达标”并要求给出并发档位。
-2. **部署平台**：是否锁定 Linux + nginx（Windows 无 SO_REUSEPORT）；当前样例按 Linux + nginx + systemd 提供，Windows 仅支持反向代理分流。
-3. **API 冻结**：v1.0 的时间点，以及是否允许在此之前做破坏性变更；冻结范围见 `docs/RELEASE.md` 第 5 节。
+1. **性能目标**：已确认不设硬性门槛（2026-12-08）。同机参考（Windows + Rakudo/MoarVM，oha `-z 8s -c 20`）：`GET /` 3380 rps / p99 68.81ms，`GET /json` 3200 / 69.33ms，`GET /users/{id:int}` 3200 / 75.40ms；Cro::HTTP::Router 原生对照为 2012~2195 rps。该表作为回归基线，不作为发版条件。
+2. **部署平台**：已确认以 Linux + nginx + systemd 为生产主路径；Windows 仅作为开发环境或反向代理后的运行环境（无 `SO_REUSEPORT`，只能反向代理分流）。
+3. **API 冻结**：已确认于 v1.0.0（2026-12-08）冻结；承诺面见 `docs/RELEASE.md` 第 5 节，此后 minor / patch 只允许新增。
 4. **Origin 默认策略**：已确定默认关闭（不配置即不校验，兼容优先）；如需更严格可按路由开启白名单。

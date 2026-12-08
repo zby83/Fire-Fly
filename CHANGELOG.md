@@ -2,6 +2,20 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.0.0 — API 冻结
+
+### 冻结
+
+- 从本版本起，`docs/RELEASE.md` 第 5 节「承诺面」内的公开 API 按 SemVer 管理：minor / patch 只允许新增，不做破坏性变更。
+- 冻结点为当前形态；`0.x` 期间未承诺兼容，历史变更以本文件各版本小节为准。
+- 性能不设硬性门槛：README 基准表作为同机回归参考，不作为发版条件。
+- 部署定位：Linux + nginx + systemd 为生产主路径；Windows 作为开发与反向代理后的运行环境。
+
+### 检查
+
+- `META6.json` 的 `provides` 与 `lib/` 完全一致；`t/` 全量通过（含 `t/21` / `t/22` 协议一致性用例）。
+- 干净前缀 `zef install . --to=...` 安装通过，`use FireFly::App` / `use FireFly::Shutdown` 与 `bin/firefly --help` 可用。
+
 ## v0.12.3 — 测试稳定性
 
 ### 修复
