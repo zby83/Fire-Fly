@@ -4,6 +4,7 @@ use JSON::Fast;
 use FireFly::Status;
 use FireFly::Context;
 use FireFly::RPC::JSONRPC;
+use FireFly::WebSocket;
 
 # 最小可用的 MCP 服务端：把 MCP 方法注册进 JSON-RPC 注册表，
 # 复用单条/批量/通知/错误码等全部协议管线（Streamable HTTP，JSON 回复）。
@@ -169,15 +170,21 @@ class MCP is export {
 
 # MCP Streamable HTTP 传输层：
 #   POST   /mcp  JSON-RPC（initialize 时下发 Mcp-Session-Id）
-#   GET    /mcp  SSE 服务端推送流（心跳 + send() 写入的消息）
-#   DELETE /mcp  终止会话
-# 所有 /mcp 请求都校验 Accept；除 initialize 外均要求有效会话。
+#   GET    /mcp  SSE 服务端推送流（心跳 + send() 写入的消息，支持 Last-Event-ID 续传）
+#   DELETE /mcp  终止会话（可用 allow-delete 关闭，关闭后返回 405）
+# 所有 /mcp 请求都校验 Origin、MCP-Protocol-Version 与 Accept；除 initialize 外均要求有效会话。
 class MCPHTTPTransport is export {
     has JSONRPC $.rpc is required;
     has Str $.path = '/mcp';
     # 心跳间隔（秒）；<= 0 关闭心跳
     has Numeric $.keepalive = 15;
     has Bool $.require-session = True;
+    # Origin 白名单：非空时不匹配的请求返回 403（未携带 Origin 的客户端放行）
+    has @.origin-whitelist;
+    # 是否挂载 DELETE /mcp；关闭时 DELETE 返回 405（Allow: GET, POST）
+    has Bool $.allow-delete = True;
+    # 每个会话保留的 SSE 历史事件数，用于 Last-Event-ID 续传；0 表示不保留
+    has Int $.history = 128;
 
     my @PROTOCOL = <2025-06-18 2025-03-26 2024-11-05>;
 
@@ -188,31 +195,53 @@ class MCPHTTPTransport is export {
     method install($app --> Nil) {
         $app.add('POST', $!path, -> $ctx { self.post($ctx) });
         $app.add('GET', $!path, -> $ctx { self.get($ctx) });
-        $app.add('DELETE', $!path, -> $ctx { self.delete($ctx) });
+        $app.add('DELETE', $!path, -> $ctx { self.delete($ctx) }) if $!allow-delete;
     }
 
-    # 服务端主动向某个会话的 GET SSE 流推送一条消息；会话不存在返回 False
+    # 服务端主动向某个会话的 GET SSE 流推送一条消息；会话不存在返回 False。
+    # 每条消息分配递增 id 并进入历史，供 Last-Event-ID 续传。
     method send(Str:D $sid, Str:D $message --> Bool) {
-        my $ch = $!lock.protect: { %.sessions{$sid}<channel> };
-        return False without $ch;
-        $ch.send($message);
+        my %event;
+        my $ch;
+        my $ok = $!lock.protect: {
+            my $s = %.sessions{$sid};
+            with $s {
+                $s<event-id>++;
+                my $id = $s<event-id>;
+                my $text = "id: $id\ndata: $message\n\n";
+                $s<history>.push: %( id => $id, text => $text );
+                if $!history <= 0 {
+                    $s<history> = [];
+                }
+                elsif $s<history>.elems > $!history {
+                    $s<history>.splice(0, $s<history>.elems - $!history);
+                }
+                %event = %( id => $id, text => $text );
+                $ch = $s<channel>;
+                True
+            }
+            else {
+                False
+            }
+        };
+        return False unless $ok;
+        $ch.send(%event);
         True
     }
 
     method post(Context $ctx --> Status) {
+        return $ctx.halt(:status(403), :msg('Forbidden'))
+            unless self!origin-ok($ctx);
+        return $ctx.halt(:status(400), :msg('Unsupported protocol version'))
+            unless self!version-ok($ctx);
         return $ctx.halt(:status(406), :msg('Not Acceptable'))
             unless self!accepts(self!header($ctx, 'accept'), 'application/json')
                 && self!accepts(self!header($ctx, 'accept'), 'text/event-stream');
 
         my $ct = self!header($ctx, 'content-type');
-        if $ct.defined && $ct.chars && !$ct.lc.contains('application/json') {
-            return $ctx.halt(:status(415), :msg('Unsupported Media Type'));
-        }
-
-        my $pv = self!header($ctx, 'mcp-protocol-version');
-        if $pv.defined && $pv.chars && @PROTOCOL.grep(* eq $pv).elems == 0 {
-            return $ctx.halt(:status(400), :msg('Unsupported protocol version'));
-        }
+        my $media = ($ct.defined && $ct.chars) ?? $ct.split(';')[0].trim.lc !! '';
+        return $ctx.halt(:status(415), :msg('Unsupported Media Type'))
+            unless $media eq 'application/json';
 
         my $parsed;
         my $ok = try { $parsed = from-json($ctx.body-text); True } // False;
@@ -237,6 +266,10 @@ class MCPHTTPTransport is export {
     }
 
     method get(Context $ctx --> Status) {
+        return $ctx.halt(:status(403), :msg('Forbidden'))
+            unless self!origin-ok($ctx);
+        return $ctx.halt(:status(400), :msg('Unsupported protocol version'))
+            unless self!version-ok($ctx);
         return $ctx.halt(:status(406), :msg('Not Acceptable'))
             unless self!accepts(self!header($ctx, 'accept'), 'text/event-stream');
 
@@ -257,21 +290,43 @@ class MCPHTTPTransport is export {
         my $stop = %s<stop>;
         my $ka = $!keepalive;
 
+        # Last-Event-ID 续传：数字时先补发该 id 之后仍保留在历史中的事件，
+        # 并跳过通道里已经包含在历史中的旧事件，避免重复投递。
+        my @replay;
+        my $replay-max = 0;
+        my $last-raw = self!header($ctx, 'last-event-id');
+        if $last-raw.defined && $last-raw.trim ~~ /^ \d+ $/ {
+            my $last = $last-raw.trim.Int;
+            $!lock.protect: {
+                my $s = %.sessions{$sid};
+                for @($s<history>) -> %ev {
+                    @replay.push: %ev<text> if %ev<id> > $last;
+                    $replay-max = %ev<id> if %ev<id> > $replay-max;
+                }
+            }
+        }
+
         $ctx.body = supply {
             whenever $stop { done }
+            for @replay -> $text { emit $text.encode }
             if $ka > 0 {
                 whenever Supply.interval($ka) {
                     emit ": keepalive\n\n".encode;
                 }
             }
-            whenever $ch -> $msg {
-                emit "data: $msg\n\n".encode;
+            whenever $ch -> %ev {
+                next if $replay-max > 0 && %ev<id> <= $replay-max;
+                emit %ev<text>.encode;
             }
         };
         Continue
     }
 
     method delete(Context $ctx --> Status) {
+        return $ctx.halt(:status(403), :msg('Forbidden'))
+            unless self!origin-ok($ctx);
+        return $ctx.halt(:status(400), :msg('Unsupported protocol version'))
+            unless self!version-ok($ctx);
         my $sid = self!header($ctx, 'mcp-session-id');
         return $ctx.halt(:status(400), :msg('Missing Mcp-Session-Id'))
             unless $sid.defined && $sid.chars;
@@ -295,9 +350,11 @@ class MCPHTTPTransport is export {
         my $id = ('0123456789abcdef' x 32).comb.pick(32).join;
         $!lock.protect: {
             %.sessions{$id} = %(
-                channel => Channel.new,
-                stop    => Promise.new,
-                created => now,
+                channel  => Channel.new,
+                stop     => Promise.new,
+                created  => now,
+                event-id => 0,
+                history  => [],
             );
         }
         $id
@@ -311,6 +368,19 @@ class MCPHTTPTransport is export {
     method !header(Context $ctx, Str:D $name --> Str) {
         my $v = $ctx.request.defined ?? $ctx.request.header($name) !! Nil;
         ($v ~~ Str) ?? $v !! Nil
+    }
+
+    # Origin 校验：未配置白名单或请求没有 Origin 时放行
+    method !origin-ok(Context $ctx --> Bool) {
+        return True unless $ctx.request.defined;
+        origin-allowed($ctx.request, @!origin-whitelist)
+    }
+
+    # MCP-Protocol-Version：缺省时按规范降级为 2025-03-26 处理；显式给出时必须受支持
+    method !version-ok(Context $ctx --> Bool) {
+        my $pv = self!header($ctx, 'mcp-protocol-version');
+        return True unless $pv.defined && $pv.chars;
+        so @PROTOCOL.grep(* eq $pv);
     }
 
     method !accepts($header, Str:D $type --> Bool) {

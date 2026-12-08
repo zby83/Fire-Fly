@@ -1,0 +1,280 @@
+use Test;
+use lib 'lib';
+
+use Cro::HTTP::Request;
+use FireFly::App;
+use FireFly::Context;
+use FireFly::Status;
+use FireFly::RPC::JSONRPC;
+use FireFly::MCP;
+
+# MCP Streamable HTTP 协议一致性测试：
+# Origin 校验、MCP-Protocol-Version、Accept / Content-Type 矩阵、
+# 会话生命周期、SSE 事件 id 与 Last-Event-ID 续传、DELETE 405。
+
+my $ORIGIN = 'https://ok.example';
+my $BOTH = 'application/json, text/event-stream';
+my $INIT = q|{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}|;
+
+my $rpc = JSONRPC.new;
+my $mcp = MCP.new(name => 'conformance-mcp', version => '1.0.0');
+$mcp.tool('echo', 'Echo', { type => 'object' }, -> %args { 'ok' });
+$mcp.install($rpc);
+
+my $transport = MCPHTTPTransport.new(
+    :$rpc,
+    keepalive         => 0,
+    origin-whitelist  => [$ORIGIN],
+);
+my $app = App.new;
+$transport.install($app);
+
+sub mcp-req(Str $method, %headers = {}) {
+    my %h = %(origin => $ORIGIN);
+    %h{$_} = %headers{$_} for %headers.keys;
+    my $req = Cro::HTTP::Request.new(method => $method, target => '/mcp', http-version => '1.1');
+    for %h.pairs -> $p {
+        $req.append-header($p.key, $p.value) if $p.value.defined;
+    }
+    $req
+}
+
+sub send-req($a, Str $method, %headers = {}, Str :$body = '') {
+    my $req = mcp-req($method, %headers);
+    $body.chars ?? $a.handle($req, body => $body.encode) !! $a.handle($req)
+}
+
+sub http(Str $method, %headers = {}, Str :$body = '') {
+    send-req($app, $method, %headers, :$body)
+}
+
+sub init-session($a = $app, %headers = {} --> Str) {
+    my $res = send-req($a, 'POST',
+        %(accept => $BOTH, 'content-type' => 'application/json', |%headers),
+        :body($INIT));
+    $res.header('mcp-session-id').defined ?? $res.header('mcp-session-id') !! Str
+}
+
+sub recv-n($ch, Int $n, :$timeout = 5 --> List) {
+    my @got;
+    for ^$n {
+        my $p = start { $ch.receive };
+        await Promise.anyof($p, Promise.in($timeout));
+        last unless $p.status ~~ Kept;
+        @got.push: $p.result;
+    }
+    @got.List
+}
+
+# 直接构造 Context，用于读取 SSE 的 body Supply（避免 App 包装成字节流 Promise）
+sub mk-ctx(Str $method, %headers = {}, Str :$body = '') {
+    my $req = mcp-req($method, %headers);
+    Context.new(
+        request      => $req,
+        method       => $method,
+        path         => '/mcp',
+        request-body => $body.encode,
+    )
+}
+
+sub take-frames($body, Int $n, :$timeout = 5 --> List) {
+    my $ch = Channel.new;
+    $body.tap: -> $v { $ch.send($v ~~ Blob ?? $v.decode !! $v.Str) };
+    recv-n($ch, $n, :$timeout)
+}
+
+subtest 'Origin 校验' => {
+    my $evil = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json', origin => 'https://evil.example'),
+        :body($INIT));
+    is $evil.status, 403, '不匹配的 Origin 拒绝 POST';
+
+    my $ok-case = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json', origin => 'https://OK.example'),
+        :body($INIT));
+    is $ok-case.status, 200, '白名单匹配不区分大小写';
+    my $sid = $ok-case.header('mcp-session-id');
+
+    my $none = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json', origin => Nil),
+        :body($INIT));
+    is $none.status, 200, '未携带 Origin 的客户端放行';
+
+    is http('GET', %(accept => 'text/event-stream', 'mcp-session-id' => $sid, origin => 'https://evil.example')).status,
+        403, 'GET 同样校验 Origin';
+    is http('DELETE', %('mcp-session-id' => $sid, origin => 'https://evil.example')).status,
+        403, 'DELETE 同样校验 Origin';
+
+    my $later = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json',
+          'mcp-session-id' => $sid, origin => 'https://evil.example'),
+        :body(q|{"jsonrpc":"2.0","id":2,"method":"tools/list"}|));
+    is $later.status, 403, '已有会话的后续请求同样校验';
+};
+
+subtest 'MCP-Protocol-Version' => {
+    my $sid = init-session();
+    ok $sid.defined, 'initialize 可省略版本头';
+
+    my $supported = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json',
+          'mcp-session-id' => $sid, 'mcp-protocol-version' => '2025-03-26'),
+        :body(q|{"jsonrpc":"2.0","id":3,"method":"tools/list"}|));
+    is $supported.status, 200, '受支持的版本通过';
+
+    my $unsupported = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json',
+          'mcp-session-id' => $sid, 'mcp-protocol-version' => '1999-01-01'),
+        :body(q|{"jsonrpc":"2.0","id":4,"method":"tools/list"}|));
+    is $unsupported.status, 400, '不支持的版本返回 400';
+
+    is http('GET',
+        %(accept => 'text/event-stream', 'mcp-session-id' => $sid,
+          'mcp-protocol-version' => '1999-01-01')).status,
+        400, 'GET 同样校验版本';
+
+    my $bad-init = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json',
+          'mcp-protocol-version' => '1999-01-01'),
+        :body($INIT));
+    is $bad-init.status, 400, 'initialize 携带不支持版本也返回 400';
+};
+
+subtest 'Accept 与 Content-Type 矩阵' => {
+    is http('POST', %('content-type' => 'application/json'), :body($INIT)).status,
+        406, '缺少 Accept';
+
+    is http('POST', %(accept => 'application/json', 'content-type' => 'application/json'), :body($INIT)).status,
+        406, 'Accept 缺少 text/event-stream';
+
+    my $sid = init-session();
+
+    is http('POST',
+        %(accept => $BOTH, 'content-type' => 'text/plain', 'mcp-session-id' => $sid),
+        :body('{}')).status,
+        415, 'Content-Type 非 JSON';
+
+    is http('POST',
+        %(accept => $BOTH, 'mcp-session-id' => $sid),
+        :body('{}')).status,
+        415, '缺少 Content-Type';
+
+    is http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json; charset=utf-8', 'mcp-session-id' => $sid),
+        :body(q|{"jsonrpc":"2.0","id":5,"method":"tools/list"}|)).status,
+        200, '允许 charset 参数';
+
+    is http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json-rpc', 'mcp-session-id' => $sid),
+        :body('{}')).status,
+        415, 'media type 精确匹配';
+
+    is http('GET', %(accept => 'application/json', 'mcp-session-id' => $sid)).status,
+        406, 'GET 需要 text/event-stream';
+
+    is http('GET', %(accept => 'text/event-stream', 'mcp-session-id' => $sid)).status,
+        200, 'GET Accept 正确时通过';
+};
+
+subtest 'JSON 响应与通知' => {
+    my $res = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json'),
+        :body($INIT));
+    is $res.status, 200, 'initialize 200';
+    like $res.content-type.Str, /'application/json'/, 'JSON 响应声明 application/json';
+    is $res.body.result<jsonrpc>, '2.0', '响应 jsonrpc 2.0';
+
+    my $sid = $res.header('mcp-session-id');
+    like $sid, /^ <[0..9a..f]> ** 32 $/, '会话 id 为 32 位十六进制';
+
+    my $note = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json', 'mcp-session-id' => $sid),
+        :body(q|{"jsonrpc":"2.0","method":"notifications/initialized"}|));
+    is $note.status, 202, '通知返回 202';
+    is $note.body-blob.result.elems, 0, '通知无响应体';
+};
+
+subtest 'DELETE 与会话生命周期' => {
+    is http('DELETE', %()).status, 400, '缺少会话返回 400';
+    is http('DELETE', %('mcp-session-id' => 'deadbeef')).status, 404, '未知会话返回 404';
+
+    my $sid = init-session();
+    ok $sid.defined, '会话已建立';
+    is http('DELETE', %('mcp-session-id' => $sid)).status, 204, '删除返回 204';
+
+    is http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json', 'mcp-session-id' => $sid),
+        :body(q|{"jsonrpc":"2.0","id":6,"method":"tools/list"}|)).status,
+        404, '删除后会话失效';
+};
+
+subtest '关闭 DELETE 时返回 405' => {
+    my $app2 = App.new;
+    my $t2 = MCPHTTPTransport.new(:$rpc, keepalive => 0, allow-delete => False,
+                                  origin-whitelist => [$ORIGIN]);
+    $t2.install($app2);
+
+    my $res = send-req($app2, 'DELETE', %());
+    is $res.status, 405, 'DELETE 返回 405';
+    my $allow = $res.header('allow').defined ?? $res.header('allow') !! '';
+    like $allow, /'POST'/, 'Allow 包含 POST';
+    like $allow, /'GET'/, 'Allow 包含 GET';
+};
+
+subtest 'SSE 事件 id 与 Last-Event-ID 续传' => {
+    my $sid = init-session();
+    ok $transport.send($sid, q|{"jsonrpc":"2.0","method":"notifications/progress","params":{"n":1}}|), 'send 1';
+    ok $transport.send($sid, q|{"jsonrpc":"2.0","method":"notifications/progress","params":{"n":2}}|), 'send 2';
+
+    my $ctx = mk-ctx('GET',
+        %(accept => 'text/event-stream', 'mcp-session-id' => $sid, 'last-event-id' => '0'));
+    is $transport.get($ctx), Continue, '继续管线';
+    is $ctx.status, 200, '续传 GET 200';
+
+    my $live = Channel.new;
+    $ctx.body.tap: -> $v { $live.send($v ~~ Blob ?? $v.decode !! $v.Str) };
+
+    my @replay = recv-n($live, 2);
+    is @replay.elems, 2, '补发两条历史事件';
+    like @replay[0], /^'id: 1' \n 'data: ' .* '"n":1'/, '第一条事件带 id';
+    like @replay[1], /^'id: 2' \n 'data: ' .* '"n":2'/, '第二条事件带 id';
+
+    ok $transport.send($sid, q|{"jsonrpc":"2.0","method":"notifications/progress","params":{"n":3}}|), 'send 3';
+    my @live-frames = recv-n($live, 1);
+    is @live-frames.elems, 1, '续传后继续接收实时事件';
+    like @live-frames[0], /^'id: 3' \n 'data: ' .* '"n":3'/, '实时事件延续编号';
+
+    my $sid2 = init-session();
+    $transport.send($sid2, q|{"jsonrpc":"2.0","method":"notifications/progress","params":{"n":1}}|);
+    $transport.send($sid2, q|{"jsonrpc":"2.0","method":"notifications/progress","params":{"n":2}}|);
+    $transport.send($sid2, q|{"jsonrpc":"2.0","method":"notifications/progress","params":{"n":3}}|);
+
+    my $ctx2 = mk-ctx('GET',
+        %(accept => 'text/event-stream', 'mcp-session-id' => $sid2, 'last-event-id' => '2'));
+    is $transport.get($ctx2), Continue, '继续管线';
+    my @after = take-frames($ctx2.body, 1);
+    is @after.elems, 1, '只补发 last-event-id 之后的事件';
+    like @after[0], /^'id: 3'/, '跳过早于 Last-Event-ID 的事件';
+};
+
+subtest 'SSE 历史事件数量上限' => {
+    my $app3 = App.new;
+    my $t3 = MCPHTTPTransport.new(:$rpc, keepalive => 0, history => 2,
+                                  origin-whitelist => [$ORIGIN]);
+    $t3.install($app3);
+
+    my $sid = init-session($app3);
+    $t3.send($sid, q|{"jsonrpc":"2.0","method":"notifications/progress","params":{"n":1}}|);
+    $t3.send($sid, q|{"jsonrpc":"2.0","method":"notifications/progress","params":{"n":2}}|);
+    $t3.send($sid, q|{"jsonrpc":"2.0","method":"notifications/progress","params":{"n":3}}|);
+
+    my $ctx = mk-ctx('GET',
+        %(accept => 'text/event-stream', 'mcp-session-id' => $sid, 'last-event-id' => '0'));
+    is $t3.get($ctx), Continue, '继续管线';
+    my @frames = take-frames($ctx.body, 2);
+    is @frames.elems, 2, '只保留最近两条历史事件';
+    like @frames[0], /^'id: 2'/, '保留第二条';
+    like @frames[1], /^'id: 3'/, '保留第三条';
+};
+
+done-testing;

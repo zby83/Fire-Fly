@@ -1,0 +1,171 @@
+use Test;
+use lib 'lib';
+
+use JSON::Fast;
+use Cro::HTTP::Request;
+use FireFly::App;
+use FireFly::RPC::JSONRPC;
+
+# JSON-RPC 2.0 协议一致性测试：按规范（含官方示例向量）覆盖请求、响应、批量与错误码。
+
+my $rpc = JSONRPC.new;
+$rpc.register('subtract', -> $params, $ctx {
+    $params ~~ Positional
+        ?? $params[0] - $params[1]
+        !! $params<minuend> - $params<subtrahend>
+});
+$rpc.register('update', -> $params, $ctx { %( ok => True ) });
+$rpc.register('foobar', -> $params, $ctx { 'foobar' });
+$rpc.register('notify', -> $params, $ctx { 'ignored' });
+$rpc.register('fail', -> $params, $ctx { die 'boom' });
+$rpc.register('custom', -> $params, $ctx {
+    die JSONRPCError.new(:code(-32001), :message('custom'), :data(42));
+});
+
+sub call(Str $json --> Any) { $rpc.handle-payload($json) }
+
+subtest '位置参数与命名参数' => {
+    my $pos = call(q|{"jsonrpc":"2.0","id":1,"method":"subtract","params":[42,23]}|);
+    is $pos<jsonrpc>, '2.0', 'jsonrpc 固定为 2.0';
+    is $pos<id>, 1, '数字 id 原样返回';
+    is $pos<result>, 19, '位置参数';
+    ok !($pos<error>:exists), '无 error 成员';
+
+    my $named = call(q|{"jsonrpc":"2.0","id":"abc","method":"subtract","params":{"minuend":42,"subtrahend":23}}|);
+    is $named<id>, 'abc', '字符串 id 原样返回';
+    is $named<result>, 19, '命名参数';
+
+    is call(q|{"jsonrpc":"2.0","id":2,"method":"foobar"}|)<result>, 'foobar', '省略 params';
+};
+
+subtest '通知不产生响应' => {
+    ok !call(q|{"jsonrpc":"2.0","method":"update","params":[1,2,3,4,5]}|).defined, '普通通知';
+    ok !call(q|{"jsonrpc":"2.0","method":"notify"}|).defined, '无参数通知';
+    ok !call(q|{"jsonrpc":"2.0","method":"nope"}|).defined, '未知方法通知也不响应';
+    ok !call(q|{"jsonrpc":"2.0","method":"foobar","params":"bar"}|).defined, '参数非法的通知不响应';
+};
+
+subtest '批量请求' => {
+    my $r = call(q|[{"jsonrpc":"2.0","id":1,"method":"subtract","params":[42,23]},{"jsonrpc":"2.0","id":2,"method":"foobar"}]|);
+    is $r.elems, 2, '两条响应';
+    is $r[0]<result>, 19, '第一条结果';
+    is $r[1]<result>, 'foobar', '第二条结果';
+
+    my $mixed = call(q|[{"jsonrpc":"2.0","id":1,"method":"foobar"},{"jsonrpc":"2.0","method":"notify"},{"jsonrpc":"2.0","method":"update"}]|);
+    is $mixed.elems, 1, '通知从批量响应中过滤';
+    is $mixed[0]<id>, 1, '保留有 id 的请求';
+
+    ok !call(q|[{"jsonrpc":"2.0","method":"notify"},{"jsonrpc":"2.0","method":"update"}]|).defined,
+        '全通知批量不产生响应';
+};
+
+subtest '空批量与非法批量元素' => {
+    my $empty = call('[]');
+    is $empty<error><code>, -32600, '空批量视为 Invalid Request';
+    ok !$empty<id>.defined, 'id 为 null';
+
+    my $one = call('[1]');
+    is $one.elems, 1, '单个非法元素返回一条错误';
+    is $one[0]<error><code>, -32600, 'Invalid Request';
+    ok !$one[0]<id>.defined, 'id 为 null';
+
+    my $three = call('[1,2,3]');
+    is $three.elems, 3, '三个非法元素返回三条错误';
+    is-deeply $three».<error>».<code>.List, (-32600, -32600, -32600), '错误码一致';
+};
+
+subtest '非法请求对象' => {
+    for ('"not an object"' => '字符串'), ('1' => '数字'), ('true' => '布尔'), ('null' => 'null') -> $p {
+        my $r = call($p.key);
+        is $r<error><code>, -32600, "{$p.value} 视为 Invalid Request";
+        ok !$r<id>.defined, "{$p.value} 的 id 为 null";
+    }
+
+    my $no-version = call(q|{"id":1,"method":"foobar"}|);
+    is $no-version<error><code>, -32600, '缺少 jsonrpc';
+
+    my $bad-version = call(q|{"jsonrpc":"1.0","id":1,"method":"foobar"}|);
+    is $bad-version<error><code>, -32600, 'jsonrpc 版本错误';
+
+    my $no-method = call(q|{"jsonrpc":"2.0","id":1}|);
+    is $no-method<error><code>, -32600, '缺少 method';
+
+    my $bad-method = call(q|{"jsonrpc":"2.0","id":1,"method":123}|);
+    is $bad-method<error><code>, -32600, 'method 非字符串';
+};
+
+subtest 'id 类型' => {
+    my $null = call(q|{"jsonrpc":"2.0","id":null,"method":"foobar"}|);
+    ok $null<id>:exists, 'id: null 仍返回 id 成员';
+    ok !$null<id>.defined, 'id 为 null';
+    is $null<result>, 'foobar', '正常执行';
+
+    for (q|{"a":1}|, q|[1]|, q|true|) -> $bad {
+        my $r = call(q|{"jsonrpc":"2.0","id":| ~ $bad ~ q|,"method":"foobar"}|);
+        is $r<error><code>, -32600, "id 类型 $bad 视为 Invalid Request";
+        ok !$r<id>.defined, '错误响应 id 为 null';
+    }
+};
+
+subtest '方法不存在' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"nope"}|);
+    is $r<error><code>, -32601, 'Method not found';
+    is $r<id>, 1, '回显 id';
+};
+
+subtest '参数非法' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"foobar","params":"bar"}|);
+    is $r<error><code>, -32602, 'Invalid params';
+    is $r<id>, 1, '回显 id';
+};
+
+subtest '解析错误' => {
+    my $r = call('{not json');
+    is $r<jsonrpc>, '2.0', 'jsonrpc 固定为 2.0';
+    is $r<error><code>, -32700, 'Parse error';
+    ok !$r<id>.defined, 'id 为 null';
+};
+
+subtest '处理器异常与自定义错误' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"fail"}|);
+    is $r<error><code>, -32603, 'Internal error';
+    like $r<error><data>, /'boom'/, '附带原始异常信息';
+
+    my $c = call(q|{"jsonrpc":"2.0","id":2,"method":"custom"}|);
+    is $c<error><code>, -32001, '自定义 code';
+    is $c<error><message>, 'custom', '自定义 message';
+    is $c<error><data>, 42, '自定义 data';
+};
+
+subtest 'HTTP 传输状态码与响应头' => {
+    my $app = App.new;
+    $app.add('POST', '/rpc', $rpc.handler);
+
+    my $ok = $app.handle(
+        Cro::HTTP::Request.new(method => 'POST', target => '/rpc', http-version => '1.1'),
+        body => q|{"jsonrpc":"2.0","id":7,"method":"subtract","params":[9,4]}|.encode,
+    );
+    is $ok.status, 200, '请求返回 200';
+    like $ok.content-type.Str, /'application/json'/, '声明 application/json';
+    is $ok.body.result<jsonrpc>, '2.0', '响应 jsonrpc';
+    is $ok.body.result<id>, 7, '响应 id';
+    is $ok.body.result<result>, 5, '响应 result';
+
+    my $note = $app.handle(
+        Cro::HTTP::Request.new(method => 'POST', target => '/rpc', http-version => '1.1'),
+        body => q|{"jsonrpc":"2.0","method":"notify"}|.encode,
+    );
+    is $note.status, 202, '通知返回 202';
+    is $note.body-blob.result.elems, 0, '通知无响应体';
+
+    my $bad = $app.handle(
+        Cro::HTTP::Request.new(method => 'POST', target => '/rpc', http-version => '1.1'),
+        body => '{oops'.encode,
+    );
+    is $bad.status, 200, '解析错误仍返回 200';
+    like $bad.content-type.Str, /'application/json'/, '声明 application/json';
+    is $bad.body.result<error><code>, -32700, 'Parse error';
+    ok !$bad.body.result<id>.defined, 'id 为 null';
+};
+
+done-testing;

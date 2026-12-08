@@ -1,6 +1,6 @@
 # FireFly Roadmap
 
-基线：v0.9.0。目标：在 v1.0 API 冻结前补齐协议一致性、安全边界与生产化验证。
+基线：v0.10.0。目标：在 v1.0 API 冻结前补齐协议一致性、安全边界与生产化验证。
 范围依据：[开发文档](../Raku-WebFramework-可行性分析.md) 的 M0～M5 与风险登记册。
 
 ## 一、对照开发文档的完成情况
@@ -10,14 +10,14 @@
 | M1 核心 | 已完成 | Status / Context / Handler / Router（段匹配）/ 洋葱中间件 / 错误边界 | 0.1.0 |
 | M2 适配 + HTTP 完整度 | 已完成 | transform、body 上限与读超时、整体超时、静态文件与 Range、CORS、gzip、SSE、优雅停机、keep-alive、TLS | 0.2.0～0.6.0 |
 | M3 WebSocket | 已完成 | 握手校验、会话、心跳、背压；示例广播与浏览器演示页 | 0.2.0 / 0.7.0 |
-| M4 JSON-RPC + MCP | 部分完成 | 批量 / 通知 / 错误码、MCP 工具资源提示词、Streamable HTTP、WebSocket 传输、WS Origin 校验与安全边界 | 0.2.0～0.9.0 |
-| M5 工程化 | 部分完成 | 示例应用、CI 双平台、bench 脚本、README | 0.3.0～0.9.0 |
+| M4 JSON-RPC + MCP | 已完成 | 批量 / 通知 / 错误码、MCP 工具资源提示词、Streamable HTTP、WebSocket 传输、WS Origin 校验与安全边界、JSON-RPC / MCP HTTP 协议一致性 | 0.2.0～0.10.0 |
+| M5 工程化 | 部分完成 | 示例应用、CI 双平台、bench 脚本、README | 0.3.0～0.10.0 |
 
-M4 未完成的部分是**协议一致性测试**（开发文档风险登记册中的中高风险项）；Origin 校验与 WebSocket 安全边界已在 0.9.0 完成。
+协议一致性测试已在 0.10.0 完成（`t/21`、`t/22`）；Origin 校验与 WebSocket 安全边界在 0.9.0 完成。
 
 ## 二、下一步优先级
 
-### P0 协议一致性
+### P0 协议一致性（0.10.0 已完成）
 
 - 用 JSON-RPC 2.0 官方测试向量覆盖：位置参数 / 命名参数、通知、空批量、全通知批量、非法请求对象、`id: null`、方法不存在、参数非法。
 - MCP Streamable HTTP 规范清单：`Origin` 校验（非法返回 403）、`MCP-Protocol-Version` 缺失与不支持的降级策略、SSE `event id` + `Last-Event-ID` 续传、`DELETE` 不允许时返回 405、`Accept` / `Content-Type` 矩阵、JSON 响应必须声明 `application/json`。
@@ -57,7 +57,7 @@ M4 未完成的部分是**协议一致性测试**（开发文档风险登记册�
 | 版本 | 主题 | 交付物 / 验收 |
 | --- | --- | --- |
 | v0.9.0 | WebSocket Origin 校验 + 安全边界 | `t/20-ws-security`；`origin-whitelist`、`max-message-size`、1002/1009 关闭、MCP `max-sessions`；README / 开发文档同步 |
-| v0.10.0 | 协议一致性 | `t/21` JSON-RPC 官方向量、`t/22` MCP Streamable HTTP 规范清单 |
+| v0.10.0 | 已完成：协议一致性 | `t/21` JSON-RPC 官方向量、`t/22` MCP Streamable HTTP 规范清单；HTTP 增加 Origin 校验、版本头、SSE 事件 id/续传、`allow-delete` / 405、严格 Content-Type |
 | v0.11.0 | 生产化 | 指标补齐、长稳脚本、部署样例、基准结论表 |
 | v0.12.0 | 发布准备 | `CHANGELOG.md`、`zef install` 验证、API 冻结评审清单 |
 | v1.0.0 | API 冻结 | SemVer 1.0 兼容承诺，冻结清单全部通过 |

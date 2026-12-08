@@ -200,14 +200,23 @@ $mcp.install($rpc);
 Streamable HTTP 传输：
 
 ```raku
-my $transport = MCPHTTPTransport.new(:$rpc, keepalive => 15);
+my $transport = MCPHTTPTransport.new(
+    :$rpc,
+    keepalive        => 15,                        # GET 心跳间隔（秒），0 关闭
+    origin-whitelist => ['https://app.example'],   # 非空时校验 Origin，不匹配 403
+    allow-delete     => True,                      # 关闭后 DELETE 返回 405
+    history          => 128,                       # 每会话保留的 SSE 事件数，0 不保留
+);
 $transport.install($app);          # POST /mcp、GET /mcp、DELETE /mcp
 $transport.send($session-id, '{"jsonrpc":"2.0","method":"notifications/progress"}');
 ```
 
 - `POST /mcp`：`initialize` 下发 `Mcp-Session-Id`，后续请求必须携带；缺失 400，未知会话 404。
-- 请求头需声明 `Accept: application/json, text/event-stream`，否则 406；`Content-Type` 非 JSON 返回 415。
-- `GET /mcp`：SSE 服务端推送流（心跳 + `send()` 消息）；`DELETE /mcp` 终止会话返回 204。
+- 请求头需声明 `Accept: application/json, text/event-stream`，否则 406；`Content-Type` 必须是 `application/json`（允许 `charset` 等参数），否则 415。
+- `MCP-Protocol-Version` 请求头可选：缺失时按 2025-03-26 语义放行，显式传入不支持版本返回 400；POST / GET / DELETE 一致校验。
+- `Origin` 与 WebSocket 语义一致（[WebSocket 传输](#mcpfireflymcp) 小节同款规则）。
+- `GET /mcp`：SSE 服务端推送流（心跳 + `send()` 消息）。每条消息带递增 `id`，客户端可用 `Last-Event-ID` 续传，服务端补发该 id 之后的历史事件。
+- `DELETE /mcp` 终止会话返回 204；`allow-delete => False` 时不挂载该路由，返回 405 并声明 `Allow: GET, POST`。
 
 WebSocket 传输（每个连接即一个会话，方法分发与 HTTP 完全一致）：
 
@@ -486,6 +495,8 @@ raku -Ilib t\17-request-timeout.rakutest
 raku -Ilib t\18-ws-broadcast-example.rakutest
 raku -Ilib t\19-rpc-ws.rakutest
 raku -Ilib t\20-ws-security.rakutest
+raku -Ilib t\21-jsonrpc-conformance.rakutest
+raku -Ilib t\22-mcp-http-conformance.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：
