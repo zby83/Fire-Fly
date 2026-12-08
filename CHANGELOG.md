@@ -2,6 +2,26 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.7.0 — Redis 总线后端
+
+### 新增
+
+- `FireFly::Bus::Redis`：`Bus` 角色的 Redis Pub/Sub 实现 `RedisBus`，使 `WebSocketHub` 等可在多进程 / 多主机间共享广播。
+  - 无需第三方模块：核心 `IO::Socket::INET` / `IO::Socket::Async` 手写 RESP 协议。
+  - 发布走独立同步连接；订阅用 `PSUBSCRIBE <prefix>*` 在后台异步连接接收，`subscribe` / `unsubscribe` 纯本地操作，无需与服务端往返。
+  - 支持 `host` / `port` / `password` / `database` / `prefix` / `reconnect-delay`；断线后自动重连并重新发起模式订阅。
+  - `close` 停止后台读循环并释放连接。
+- 新增 `t/30-bus-redis`：实现 `Bus` 角色、单总线往返、多订阅者、退订停止投递、前缀隔离、`close` 后停止投递；检测不到 Redis（默认 `127.0.0.1:6379`，可用 `REDIS_HOST` / `REDIS_PORT` 覆盖）时整组跳过。
+
+### 变更
+
+- `META6.json` 新增 `FireFly::Bus::Redis`（无新增第三方依赖）。
+- README 补充 Redis 后端用法与 `:prefix` 命名空间隔离说明。
+
+### 兼容性
+
+- 纯新增：未使用 `RedisBus` 的项目行为不变；`Bus` 角色与 `MemoryBus` 未改动。
+
 ## v1.6.0 — 多实例扩展：消息总线与会话共享
 
 ### 新增

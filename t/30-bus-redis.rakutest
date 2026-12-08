@@ -1,0 +1,101 @@
+use Test;
+use lib 'lib';
+
+use FireFly::Bus;
+use FireFly::Bus::Redis;
+
+# Redis 后端总线：发布/订阅往返、多订阅者、退订、前缀隔离与 close 停止投递。
+# 需要可用的 Redis（默认 127.0.0.1:6379，可用 REDIS_HOST / REDIS_PORT 覆盖）；
+# 不可用时整组跳过，不影响全量测试。
+
+my Str $host = %*ENV<REDIS_HOST> // '127.0.0.1';
+my Int $port = (%*ENV<REDIS_PORT> // '6379').Int;
+
+# 探测 Redis 是否可用
+my Bool $available = False;
+try {
+    my $probe = IO::Socket::INET.new(host => $host, port => $port);
+    $probe.close;
+    $available = True;
+}
+
+unless $available {
+    plan :skip-all("Redis 不可用（{$host}:{$port}），跳过 RedisBus 测试");
+    exit;
+}
+plan 15;
+
+# 每次运行用独立前缀，避免与真实频道或其他测试串扰
+my Str $pfx = 'fftest:' ~ (1 .. 8).map({ '0123456789abcdef'.comb.pick }).join ~ ':';
+
+sub wait-until(&cond, Real $timeout = 3 --> Bool) {
+    my $deadline = now + $timeout;
+    until &cond() || now > $deadline { sleep 0.01 }
+    &cond() ?? True !! False;
+}
+
+# 反复发布，直到收到（容忍 PSUBSCRIBE 尚未在服务端生效的启动延迟）
+sub deliver(RedisBus $bus, Str $channel, Str $payload, @sink, Real $timeout = 4 --> Bool) {
+    my $deadline = now + $timeout;
+    while now < $deadline {
+        $bus.publish($channel, $payload);
+        return True if wait-until({ @sink.elems }, 0.25);
+    }
+    False;
+}
+
+my $bus = RedisBus.new(host => $host, port => $port, prefix => $pfx);
+
+# 1. 实现 Bus 角色
+ok $bus ~~ Bus, 'RedisBus 实现 Bus 角色';
+
+# 2. 单总线发布 / 订阅往返
+my @a;
+my $tok-a = $bus.subscribe($pfx ~ 'one', -> Str $p { @a.push($p) });
+ok deliver($bus, $pfx ~ 'one', 'warm', @a), '订阅生效（预热）';
+@a = ();
+$bus.publish($pfx ~ 'one', 'hello');
+ok wait-until({ @a.elems }), '单总线收到消息';
+is-deeply @a.List, ('hello',), '负载内容一致';
+
+# 3. 同一频道多个订阅者
+my @b;
+my @c;
+my $tok-b = $bus.subscribe($pfx ~ 'two', -> Str $p { @b.push($p) });
+my $tok-c = $bus.subscribe($pfx ~ 'two', -> Str $p { @c.push($p) });
+is $bus.subscriber-count($pfx ~ 'two'), 2, '本地订阅计数为 2';
+ok deliver($bus, $pfx ~ 'two', 'multi', @b), '多订阅者：第一路收到';
+ok wait-until({ @c.elems }), '多订阅者：第二路收到';
+is @b[0], 'multi', '第一路负载一致';
+is @c[0], 'multi', '第二路负载一致';
+
+# 4. 退订后不再投递，其他订阅者不受影响
+$bus.unsubscribe($pfx ~ 'two', $tok-b);
+$bus.publish($pfx ~ 'two', 'after');
+ok wait-until({ @c.elems >= 2 }), '仍订阅的一路继续收到';
+is @b.elems, 1, '已退订的一路不再投递';
+
+# 5. 前缀隔离：不同前缀的同名频道互不串扰
+my $bus-a = RedisBus.new(host => $host, port => $port, prefix => $pfx ~ 'A:');
+my $bus-b = RedisBus.new(host => $host, port => $port, prefix => $pfx ~ 'B:');
+my @iso-a;
+my @iso-b;
+$bus-a.subscribe('x', -> Str $p { @iso-a.push($p) });
+$bus-b.subscribe('x', -> Str $p { @iso-b.push($p) });
+ok deliver($bus-a, 'x', 'fromA', @iso-a), 'A 前缀收到自己的消息';
+sleep 0.3;
+is @iso-b.elems, 0, 'B 前缀未收到 A 的消息';
+$bus-a.close;
+$bus-b.close;
+
+# 6. close 后不再投递
+my @d;
+my $tok-d = $bus.subscribe($pfx ~ 'close', -> Str $p { @d.push($p) });
+ok deliver($bus, $pfx ~ 'close', 'pre', @d), '关闭前可投递';
+my Int $before = @d.elems;
+$bus.close;
+my $bus-pub = RedisBus.new(host => $host, port => $port, prefix => $pfx);
+$bus-pub.publish($pfx ~ 'close', 'post');
+sleep 0.4;
+is @d.elems, $before, 'close 后不再投递';
+$bus-pub.close;

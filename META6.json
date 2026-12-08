@@ -1,6 +1,6 @@
 {
   "name": "FireFly",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "authors": ["Rakuish"],
   "auth": "zef:skyter10086",
   "license": "Artistic-2.0",
@@ -20,6 +20,7 @@
     "FireFly::GRPC::Web": "lib/FireFly/GRPC/Web.rakumod",
     "FireFly::GraphQL": "lib/FireFly/GraphQL.rakumod",
     "FireFly::Bus": "lib/FireFly/Bus.rakumod",
+    "FireFly::Bus::Redis": "lib/FireFly/Bus/Redis.rakumod",
     "FireFly::WebSocket": "lib/FireFly/WebSocket.rakumod",
     "FireFly::WebSocket::Hub": "lib/FireFly/WebSocket/Hub.rakumod",
     "FireFly::Metrics": "lib/FireFly/Metrics.rakumod",

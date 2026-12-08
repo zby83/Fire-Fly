@@ -51,7 +51,7 @@
 - gRPC-Web（一元 + 服务端流）：已完成（v1.1.0，`FireFly::GRPC::Web`、`t/26`）；v1.1.1 补齐消息大小上限、`GRPCError`、指标与 `grpc-web-cors` 预设；`bench/grpc-web.raku` 覆盖一元与流的吞吐、延迟分位及服务端指标校验。
 - GraphQL 可选适配：已完成（v1.4.0，`FireFly::GraphQL`、`t/28`）；验证 `GraphQL:ver<0.6.2+>`（需 `Text::Wrap`）可用，按模块封装 POST / GET、变量与操作名、请求校验与错误语义，执行加锁规避模块内部状态串扰。
 - GraphQL 工程化：已完成（v1.5.0）；新增 `max-depth` / `max-complexity` 查询限制与 APQ 持久化查询（预注册、自动登记、`persisted-only` 白名单、GET `extensions`），依赖 `Digest::SHA256::Native`。
-- 多实例扩展：已完成（v1.6.0，`FireFly::Bus` + `t/29`）；`Bus` 发布订阅抽象与 `MemoryBus` 实现，`WebSocketHub(:$bus, :$node-id)` 跨实例房间广播（按需订阅、空房间退订、节点内不重复投递），`SessionStorage` 角色使会话可共享（`load` / `save`），外部 Redis / NATS 后端按同一接口实现。
+- 多实例扩展：已完成（v1.6.0，`FireFly::Bus` + `t/29`）；`Bus` 发布订阅抽象与 `MemoryBus` 实现，`WebSocketHub(:$bus, :$node-id)` 跨实例房间广播（按需订阅、空房间退订、节点内不重复投递），`SessionStorage` 角色使会话可共享（`load` / `save`），外部 Redis / NATS 后端按同一接口实现。Redis 后端已完成（v1.7.0，`FireFly::Bus::Redis` + `t/30`，无第三方依赖、断线自动重连）。
 - 模板、静态站点等非核心能力：保持不做。
 
 ## 三、版本节奏
@@ -77,6 +77,7 @@
 | v1.4.0 | 已完成：GraphQL 适配（2026-12-08） | `FireFly::GraphQL`：SDL 字符串 / 文件、POST JSON 与 `application/graphql`、GET 查询（可关闭）、变量与 operationName、400/405/415 语义、执行加锁；示例 `/graphql`；`t/28` |
 | v1.5.0 | 已完成：GraphQL 工程化（2026-12-09） | 查询深度 / 复杂度限制；APQ 持久化查询（预注册、自动登记、`persisted-only` 白名单、GET `extensions`）；`Digest::SHA256::Native`；`t/28` 扩展至 17 个子测试 |
 | v1.6.0 | 已完成：多实例扩展（2026-12-09） | `FireFly::Bus` 发布订阅抽象 + `MemoryBus`；`WebSocketHub` 跨实例广播（按需订阅、空房间退订、节点内不重复投递、节点前缀 id）；`SessionStorage` 角色与会话 `load` / `save` 共享存储；`t/29` |
+| v1.7.0 | 已完成：Redis 总线后端（2026-12-09） | `FireFly::Bus::Redis`（`RedisBus does Bus`）：Redis Pub/Sub、`PSUBSCRIBE <prefix>*`、断线自动重连、`close` 释放；无第三方依赖；`t/30`（无 Redis 自动跳过） |
 
 ## 四、需要拍板的决策
 

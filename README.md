@@ -648,6 +648,29 @@ $app.intercept('Setup', session-middleware($shared-store));
 - 首次有成员加入房间时订阅频道，房间清空后退订，因此空闲房间不占用总线订阅。
 - 会话共享：实现 `SessionStorage`（`has` / `create` / `load` / `save` / `drop` / `ttl`）即可作为 `session-middleware` 的存储，`SessionStore` 是其进程内实现。
 
+#### Redis 后端（FireFly::Bus::Redis）
+
+`RedisBus` 基于 Redis Pub/Sub 实现跨进程总线，不引入第三方模块（使用核心 `IO::Socket::INET` / `IO::Socket::Async` 手写 RESP）。发布走独立连接，订阅用 `PSUBSCRIBE <prefix>*`，断线自动重连：
+
+```raku
+use FireFly::Bus::Redis;
+
+my $bus = RedisBus.new(
+    host     => '127.0.0.1',
+    port     => 6379,
+    password => %*ENV<REDIS_PASSWORD>,  # 未设置则不 AUTH
+    database => 0,                       # 非 0 时先 SELECT
+    prefix   => 'myapp:',                # 频道命名空间，建议与共用 Redis 的其他应用隔离
+);
+
+my $hub = WebSocketHub.new(bus => $bus, node-id => 'node-a');
+```
+
+- Redis 频道名为 `<prefix><channel>`；`prefix` 默认空表示直接使用 Bus 频道名（Hub 为 `firefly:ws:<room>`）。多个应用共用同一 Redis 时请设置 `:prefix`。
+- `subscriber-count` 只统计本进程订阅数（Redis 不提供按频道的本地订阅计数）。
+- 断线后按 `:reconnect-delay`（秒，默认 1）重连并重新发起模式订阅；`close` 停止后台读循环并释放连接。
+- `t/30-bus-redis` 在检测到 Redis（默认 `127.0.0.1:6379`，可用 `REDIS_HOST` / `REDIS_PORT` 覆盖）时运行，否则整组跳过。
+
 ### Keep-Alive（FireFly::KeepAlive）
 
 Cro 本身不提供连接空闲超时配置，FireFly 通过 HTTP 层的请求/响应转换补齐：
@@ -887,6 +910,10 @@ raku -Ilib t\23-generate.rakutest
 raku -Ilib t\24-longlived.rakutest
 raku -Ilib t\25-http-body.rakutest
 raku -Ilib t\26-grpc-web.rakutest
+raku -Ilib t\27-ws-hub.rakutest
+raku -Ilib t\28-graphql.rakutest
+raku -Ilib t\29-cluster.rakutest
+raku -Ilib t\30-bus-redis.rakutest   # 需可用的 Redis，否则自动跳过
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：
@@ -901,7 +928,7 @@ CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-late
 
 - 无原生 gRPC / Protobuf 支持；gRPC-Web 仅按原始字节透传，不做消息压缩与 deadline 传播。GraphQL 经 `FireFly::GraphQL` 适配，不支持 subscription（长连接推送请用 SSE / WebSocket）。
 - 路由器仅段匹配 + 约束白名单，不支持运行时正则。
-- WebSocket 房间/广播由可选模块 `FireFly::WebSocket::Hub` 提供，限于单进程内存；多实例需接入外部消息总线。
+- WebSocket 房间/广播由可选模块 `FireFly::WebSocket::Hub` 提供；单进程默认内存实现，多实例可通过 `FireFly::Bus::Redis`（Redis Pub/Sub）跨进程传播。
 - 会话存储在进程内存中，多进程/重启不共享；需要分布式会话请替换存储实现。
 - Keep-Alive 为应用层空闲计时（按连接结束响应流），不修改 TCP socket 选项。
 - 整体请求超时为可选的每请求工作线程实现（同步管道无法抢占），默认关闭；超时后处理器可能仍在后台执行。
