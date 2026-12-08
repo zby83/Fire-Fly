@@ -1,0 +1,127 @@
+use Test;
+use lib 'lib';
+
+use Cro::HTTP::Server;
+use Cro::WebSocket::Client;
+use FireFly::App;
+use FireFly::KeepAlive;
+use FireFly::SSE;
+use FireFly::WebSocket;
+
+my $port = 19000 + (^1000).pick;
+my $port0 = 20000 + (^1000).pick;
+
+my $app = App.new;
+$app.add('GET', '/ping', -> $ctx { $ctx.text('pong') });
+$app.add('GET', '/ws', -> $ctx {
+    web-socket($ctx, -> $s {
+        $s.messages.tap: -> $m { $s.send($m ~~ Str ?? "echo:$m" !! $m) }
+    });
+});
+$app.add('GET', '/events', -> $ctx {
+    my $events = Supply.interval(0.5).map({ sse-event("tick\n") }).head(4);
+    sse-response($ctx, $events);
+});
+
+my $ka = KeepAlive.new(timeout => 1);
+my $server = Cro::HTTP::Server.new(
+    host        => '127.0.0.1',
+    :$port,
+    application => $app.as-transform,
+    before      => $ka.request-transform,
+    after       => $ka.response-transform,
+);
+$server.start;
+
+my $app0 = App.new;
+$app0.add('GET', '/ping', -> $ctx { $ctx.text('pong') });
+my $ka0 = KeepAlive.new(timeout => 0);
+my $server0 = Cro::HTTP::Server.new(
+    host        => '127.0.0.1',
+    port        => $port0,
+    application => $app0.as-transform,
+    before      => $ka0.request-transform,
+    after       => $ka0.response-transform,
+);
+$server0.start;
+
+sub raw-connect(Int $port) {
+    my $sock = await IO::Socket::Async.connect('127.0.0.1', $port);
+    my $text = '';
+    my $closed = Promise.new;
+    $sock.Supply(:bin).tap(
+        -> $buf { $text ~= $buf.decode('utf-8') },
+        done => { $closed.keep },
+        quit => -> $e { $closed.keep },
+    );
+    %( :$sock, :$text, :$closed, text => -> { $text } )
+}
+
+sub wait-until(&cond, Numeric $limit = 5 --> Bool) {
+    my $t0 = now;
+    until &cond() || now - $t0 > $limit {
+        await Promise.in(0.05);
+    }
+    &cond()
+}
+
+# 在超时上限内等待 Promise，超时返回 Nil（避免测试挂起）
+sub within(Promise $p, Numeric $limit = 5) {
+    await Promise.anyof($p, Promise.in($limit));
+    ($p.status ~~ Kept) ?? $p.result !! Nil
+}
+
+subtest '同连接复用与空闲超时' => {
+    my %c = raw-connect($port);
+    await %c<sock>.write("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n".encode);
+    ok wait-until({ %c<text>().contains('pong') }), '首次请求收到响应';
+
+    await Promise.in(0.4);
+    await %c<sock>.write("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n".encode);
+    ok wait-until({ %c<text>().comb('pong').elems >= 2 }), '同连接第二次请求收到响应';
+    nok %c<closed>.status ~~ Kept, '复用期间连接未关闭';
+
+    ok wait-until({ %c<closed>.status ~~ Kept }, 4), '空闲超过 timeout 后服务端关闭连接';
+    is $ka.pending, 0, '计时器已清理';
+};
+
+subtest 'timeout 为 0 时每个响应后关闭连接' => {
+    my %z = raw-connect($port0);
+    await %z<sock>.write("GET /ping HTTP/1.1\r\nHost: x\r\n\r\n".encode);
+    ok wait-until({ %z<text>().contains('pong') }), '请求收到响应';
+    ok %z<text>().lc.contains('connection: close'), '响应带 Connection: close';
+    ok wait-until({ %z<closed>.status ~~ Kept }, 2), '响应后连接立即关闭';
+};
+
+subtest 'WebSocket 不受空闲计时影响' => {
+    my $ws = await Cro::WebSocket::Client.connect("ws://127.0.0.1:$port/ws");
+    my $inbox = Channel.new;
+    $ws.messages.tap: -> $m { $inbox.send($m) };
+
+    my $p1 = start { $inbox.receive };
+    $ws.send('hi');
+    my $m1 = within($p1);
+    is ($m1.defined ?? await $m1.body-text !! ''), 'echo:hi', '握手后回显正常';
+
+    # 空闲时间超过 keep-alive timeout，连接不应被关闭
+    await Promise.in(1.5);
+    my $p2 = start { $inbox.receive };
+    $ws.send('again');
+    my $m2 = within($p2);
+    is ($m2.defined ?? await $m2.body-text !! ''), 'echo:again', '空闲超时后仍可收发';
+
+    await $ws.close;
+};
+
+subtest 'SSE 流不被空闲计时中断' => {
+    my %s = raw-connect($port);
+    await %s<sock>.write(
+        "GET /events HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n\r\n".encode
+    );
+    # 事件间隔 0.5s，持续 2s（超过 timeout 1s）仍应收到多个事件
+    ok wait-until({ %s<text>().comb('tick').elems >= 3 }, 6), '持续收到 SSE 事件';
+};
+
+$server.stop;
+$server0.stop;
+done-testing;

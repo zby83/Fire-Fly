@@ -429,6 +429,7 @@ raku -Ilib t\12-compression.rakutest
 raku -Ilib t\13-context.rakutest
 raku -Ilib t\14-session.rakutest
 raku -Ilib t\15-keepalive.rakutest
+raku -Ilib t\16-keepalive-integration.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：
