@@ -26,8 +26,10 @@ jobs:
       - name: Install dependencies
         run: zef install --deps-only --/test .
 
-      - name: Build module
-        run: zef build .
+      - name: Verify META6 provides
+        shell: bash
+        run: |
+          raku -Ilib -MJSON::Fast -e 'my $m = from-json(slurp "META6.json"); for $m<provides>.values -> $f { die "missing: $f\n" unless $f.IO.e }'
 
       - name: Compile example
         run: raku -c -Ilib -Iexamples examples/MyApp.rakumod

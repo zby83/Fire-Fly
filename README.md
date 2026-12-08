@@ -360,7 +360,7 @@ Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`
 for f in t/*.rakutest; do raku -Ilib "$f"; done
 ```
 
-CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-latest` 与 `windows-latest` 双平台，安装依赖后执行 `zef build .`（校验 META6 `provides`）、`raku -c` 编译示例，再逐个运行上述测试。
+CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-latest` 与 `windows-latest` 双平台，安装依赖后校验 META6 `provides` 文件齐全、`raku -c` 编译示例，再逐个运行上述测试。
 
 ## 限制（v1 明确不做）
 
