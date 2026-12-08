@@ -1,0 +1,131 @@
+use Test;
+use lib 'lib';
+use Cro::HTTP::Request;
+use FireFly::Status;
+use FireFly::App;
+
+my $app = App.new;
+$app.add('GET',  '/',              -> $ctx { $ctx.text('root') });
+$app.add('GET',  '/users',         -> $ctx { $ctx.text('list') });
+$app.add('POST', '/users',         -> $ctx { $ctx.text('created', :status(201)) });
+$app.add('GET',  '/users/{id:int}', -> $ctx { $ctx.json({ id => $ctx.params<id>.Int }) });
+$app.add('GET',  '/boom',          -> $ctx { die 'boom' });
+$app.add('POST', '/echo',          -> $ctx { $ctx.text($ctx.body-text) });
+$app.intercept('Monitoring', -> $ctx, &next { $ctx.header('x-trace', 'abc'); &next($ctx) });
+$app.compile;
+
+sub do-req(Str $method, Str $target) {
+    $app.handle(Cro::HTTP::Request.new(
+        method => $method, target => $target, http-version => '1.1'
+    ))
+}
+
+subtest 'GET 基础响应与中间件' => {
+    my $res = do-req('GET', '/');
+    is $res.status, 200, '状态码';
+    is $res.body.result, 'root', 'body';
+    like $res.content-type.Str, /'text/plain'/, 'content-type';
+    is $res.header('x-trace'), 'abc', '中间件写入的响应头';
+};
+
+subtest '动态路由与 JSON' => {
+    my $res = do-req('GET', '/users/42');
+    is $res.status, 200, '状态码';
+    like $res.content-type.Str, /'application/json'/, 'json content-type';
+    is-deeply $res.body.result, %(id => 42), 'JSON body（Cro 按 content-type 解析）';
+};
+
+subtest '404' => {
+    my $res = do-req('GET', '/nope');
+    is $res.status, 404, '状态码';
+    is $res.body.result, 'Not Found', 'body';
+};
+
+subtest '405 + Allow' => {
+    my $res = do-req('DELETE', '/users');
+    is $res.status, 405, '状态码';
+    like $res.header('allow'), /'GET'/, 'Allow 含 GET';
+    like $res.header('allow'), /'POST'/, 'Allow 含 POST';
+};
+
+subtest 'HEAD 不带 body' => {
+    my $res = do-req('HEAD', '/users');
+    is $res.status, 200, '状态码沿用 GET';
+    is $res.body-blob.result.elems, 0, 'HEAD 无 body';
+};
+
+subtest 'OPTIONS' => {
+    my $res = do-req('OPTIONS', '/users');
+    is $res.status, 204, '状态码';
+    like $res.header('allow'), /'GET'/, 'Allow 含 GET';
+};
+
+subtest '异常转 500 problem+json' => {
+    my $res = do-req('GET', '/boom');
+    is $res.status, 500, '状态码';
+    like $res.content-type.Str, /'application/problem+json'/, 'problem+json';
+    like $res.body.result.Str, /'boom'/, 'detail 含原始错误';
+};
+
+# ---- 传输层请求体保护 ----
+
+my $limited = App.new(max-body-size => 8, body-timeout => 0.2);
+$limited.add('POST', '/echo', -> $ctx { $ctx.text($ctx.body-text) });
+my $transform = $limited.as-transform;
+
+sub mk-post(:$content-length, :$chunks) {
+    my $req = Cro::HTTP::Request.new(method => 'POST', target => '/echo', http-version => '1.1');
+    $req.append-header('content-length', $content-length.Str) with $content-length;
+    # 注意：from-list 把参数当作元素列表，传入 List 时必须用 | 展开
+    $req.set-body-byte-stream(Supply.from-list(|$chunks)) with $chunks;
+    $req
+}
+
+# 已经是流式的请求体直接挂上，避免 from-list 同步消费掉
+sub mk-post-stream(Supply $stream) {
+    my $req = Cro::HTTP::Request.new(method => 'POST', target => '/echo', http-version => '1.1');
+    $req.set-body-byte-stream($stream);
+    $req
+}
+
+sub run-adapter($req) {
+    my $out;
+    my $supply = $transform.transformer(Supply.from-list([$req]));
+    react {
+        whenever $supply -> $res { $out = $res }
+    }
+    $out
+}
+
+subtest 'Content-Length 超限 → 413' => {
+    my $res = run-adapter(mk-post(content-length => 100));
+    is $res.status, 413, '413';
+    is $res.body.result, 'Payload Too Large', 'body';
+};
+
+subtest '分块累计超限 → 413' => {
+    my $res = run-adapter(mk-post(chunks => ['12345'.encode, '6789'.encode]));
+    is $res.status, 413, '413';
+};
+
+subtest '读取超时 → 408' => {
+    # interval 会立即发出第 0 个值，skip 后再等 0.5s，超过 0.2s 超时
+    my $slow = Supply.interval(0.5).skip(1).head(1).map({ 'x'.encode });
+    my $res = run-adapter(mk-post-stream($slow));
+    is $res.status, 408, '408';
+    is $res.body.result, 'Request Timeout', 'body';
+};
+
+subtest '正常请求体透传' => {
+    my $res = run-adapter(mk-post(chunks => ['hello'.encode]));
+    is $res.status, 200, '200';
+    is $res.body.result, 'hello', 'echo body';
+};
+
+subtest '无 body 请求' => {
+    my $res = run-adapter(mk-post());
+    is $res.status, 200, '200';
+    is $res.body.result, '', '空 body';
+};
+
+done-testing;

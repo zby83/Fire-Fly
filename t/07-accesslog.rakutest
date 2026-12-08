@@ -1,0 +1,47 @@
+use Test;
+use lib 'lib';
+
+use Cro::HTTP::Request;
+use FireFly::App;
+use FireFly::Middleware::AccessLog;
+
+my @lines;
+my $app = App.new;
+$app.add('GET', '/',     -> $ctx { $ctx.text('ok') });
+$app.add('GET', '/json', -> $ctx { $ctx.json({ ok => True }) });
+$app.add('GET', '/boom', -> $ctx { die 'boom' });
+$app.intercept('Monitoring',
+    access-log(sink => -> Str $line { @lines.push: $line }));
+$app.compile;
+
+sub do-req(Str $target) {
+    $app.handle(Cro::HTTP::Request.new(
+        method => 'GET', target => $target, http-version => '1.1'
+    ))
+}
+
+subtest '每个请求一行日志' => {
+    do-req('/');
+    do-req('/json');
+    do-req('/nope');
+    is @lines.elems, 3, '三次请求三条日志';
+    like @lines[0], /^'GET / -> 200 '/, '成功请求';
+    like @lines[1], /^'GET /json -> 200 '/, 'JSON 请求';
+    like @lines[2], /'-> 404 '/, '404 也记录';
+};
+
+subtest '异常请求记录 500 并继续抛出' => {
+    @lines = ();
+    my $res = do-req('/boom');
+    is $res.status, 500, '应用层仍返回 500';
+    is @lines.elems, 1, '异常请求一条日志';
+    like @lines[0], /'-> 500 '/, '状态为 500';
+};
+
+subtest '日志包含耗时' => {
+    @lines = ();
+    do-req('/');
+    like @lines[0], /'ms' $/, '以毫秒结尾';
+};
+
+done-testing;

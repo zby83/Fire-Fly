@@ -1,0 +1,70 @@
+use Test;
+use lib 'lib';
+
+use FireFly::Status;
+use FireFly::Context;
+use FireFly::SSE;
+
+subtest '单行 data' => {
+    is sse-event('hello'), "data: hello\n\n", '基本格式';
+};
+
+subtest '多行 data' => {
+    is sse-event("a\nb"), "data: a\ndata: b\n\n", '换行拆成多条 data';
+};
+
+subtest 'event / id / retry' => {
+    is sse-event('x', event => 'tick', id => '1', retry => 1000),
+       "event: tick\nid: 1\nretry: 1000\ndata: x\n\n", '字段顺序';
+};
+
+subtest 'sse-response 写入 Context' => {
+    my $ctx = Context.new;
+    my $supply = Supply.from-list(<a b>);
+    my $st = sse-response($ctx, $supply);
+
+    is $st, Continue, '返回 Continue';
+    like $ctx.content-type, /'text/event-stream'/, 'content-type';
+    is $ctx.headers<cache-control>, 'no-cache', 'cache-control';
+    is $ctx.headers<x-accel-buffering>, 'no', 'x-accel-buffering';
+    ok $ctx.body ~~ Supply, 'body 是 Supply（流式）';
+
+    my @got;
+    react {
+        whenever $ctx.body -> $v { @got.push: $v ~~ Blob ?? $v.decode !! $v.Str }
+    }
+    is @got.join, "data: a\n\ndata: b\n\n", '元素被渲染成 SSE 帧';
+};
+
+subtest 'Hash 事件' => {
+    my $ctx = Context.new;
+    my $supply = Supply.from-list([%(data => 'hi', event => 'greet'),]);
+    sse-response($ctx, $supply);
+
+    my @got;
+    react {
+        whenever $ctx.body -> $v { @got.push: $v ~~ Blob ?? $v.decode !! $v.Str }
+    }
+    is @got.join, "event: greet\ndata: hi\n\n", 'Hash 事件渲染';
+};
+
+subtest 'keepalive 心跳' => {
+    my $ctx = Context.new;
+    my $events = Supply.interval(0.05).head(2).map(*.Str);
+    sse-response($ctx, $events, keepalive => 0.02);
+
+    my @got;
+    my $closed = Promise.new;
+    my $body = $ctx.body.on-close({ $closed.keep });
+    my $timed-out = False;
+    react {
+        whenever $body -> $v { @got.push: $v ~~ Blob ?? $v.decode !! $v.Str }
+        whenever $closed { done }
+        whenever Promise.in(3) { $timed-out = True; done }
+    }
+    ok !$timed-out, '事件流结束后自动关闭';
+    is @got.grep(*.contains('data:')).elems, 2, '两条数据帧';
+    ok @got.grep(*.contains(': keepalive')).elems > 0, '至少一次心跳';
+};
+
+done-testing;

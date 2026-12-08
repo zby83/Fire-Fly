@@ -1,0 +1,200 @@
+use Test;
+use lib 'lib';
+
+use JSON::Fast;
+use Cro::HTTP::Request;
+use FireFly::RPC::JSONRPC;
+use FireFly::MCP;
+use FireFly::App;
+use FireFly::Context;
+use FireFly::Status;
+
+my $rpc = JSONRPC.new;
+my $mcp = MCP.new(name => 'test-mcp', version => '1.2.3');
+$mcp.tool('add', 'Add two integers',
+    { type => 'object', properties => %(a => %(type => 'integer'), b => %(type => 'integer')) },
+    -> %args { %args<a> + %args<b> });
+$mcp.tool('boom', 'Always fails', { type => 'object' }, -> %args { die 'tool exploded' });
+$mcp.install($rpc);
+
+sub call(Str $json --> Any) { $rpc.handle-payload($json) }
+
+subtest 'initialize' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}|);
+    is $r<result><protocolVersion>, '2025-06-18', '协商版本';
+    ok $r<result><capabilities><tools>:exists, '声明 tools 能力';
+    is $r<result><serverInfo><name>, 'test-mcp', 'serverInfo.name';
+    is $r<result><serverInfo><version>, '1.2.3', 'serverInfo.version';
+};
+
+subtest '未知版本回落到默认' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}|);
+    is $r<result><protocolVersion>, '2025-06-18', '使用支持的最高版本';
+};
+
+subtest 'notifications/initialized 无响应' => {
+    my $r = call(q|{"jsonrpc":"2.0","method":"notifications/initialized"}|);
+    ok !$r.defined, '通知不产生响应';
+};
+
+subtest 'ping' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":2,"method":"ping"}|);
+    is-deeply $r<result>, %(), '空对象';
+};
+
+subtest 'tools/list' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":3,"method":"tools/list"}|);
+    is $r<result><tools>.elems, 2, '两个工具';
+    is $r<result><tools>[0]<name>, 'add', '保留注册顺序';
+    is $r<result><tools>[0]<inputSchema><type>, 'object', 'inputSchema 透传';
+};
+
+subtest 'tools/call 成功' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add","arguments":{"a":3,"b":4}}}|);
+    ok !$r<result><isError>, 'isError=false';
+    is $r<result><content>[0]<type>, 'text', 'content type';
+    is $r<result><content>[0]<text>, '7', '结果文本';
+};
+
+subtest 'tools/call 执行错误' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"boom","arguments":{}}}|);
+    ok $r<result><isError>, 'isError=true';
+    like $r<result><content>[0]<text>, /'tool exploded'/, '错误信息';
+};
+
+subtest 'tools/call 未知工具' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nope","arguments":{}}}|);
+    is $r<error><code>, -32602, '协议层错误';
+};
+
+# ---- Streamable HTTP 传输层 ----
+
+my $transport = MCPHTTPTransport.new(:$rpc, keepalive => 5);
+my $both = 'application/json, text/event-stream';
+
+sub mk-ctx(Str:D $method, :%headers, Str :$body = '', Str :$path = '/mcp') {
+    my $req = Cro::HTTP::Request.new(method => $method, target => $path);
+    for %headers.pairs -> $p { $req.append-header($p.key, $p.value) }
+    Context.new(
+        request      => $req,
+        method       => $method,
+        path         => $path,
+        request-body => $body.encode,
+    )
+}
+
+sub post-ctx(Str $body, :%headers) {
+    mk-ctx('POST', headers => %(accept => $both, content-type => 'application/json', |%headers), :$body)
+}
+
+my $init-req = q|{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}|;
+my $sid;
+
+subtest 'POST initialize 建立会话' => {
+    my $ctx = post-ctx($init-req);
+    my $st = $transport.post($ctx);
+    is $st, Continue, '继续管线';
+    is $ctx.status, 200, '200';
+    ok $ctx.headers<mcp-session-id>.defined, '返回 Mcp-Session-Id';
+    my $r = from-json($ctx.body);
+    is $r<result><protocolVersion>, '2025-06-18', '协议版本';
+    is $r<result><serverInfo><name>, 'test-mcp', 'serverInfo';
+    $sid = $ctx.headers<mcp-session-id>;
+};
+
+subtest 'POST 缺少会话 → 400' => {
+    my $ctx = post-ctx(q|{"jsonrpc":"2.0","id":2,"method":"tools/list"}|);
+    is $transport.post($ctx), Stop, '停止管线';
+    is $ctx.status, 400, '400';
+};
+
+subtest 'POST 未知会话 → 404' => {
+    my $ctx = post-ctx(q|{"jsonrpc":"2.0","id":2,"method":"tools/list"}|,
+                       headers => { 'mcp-session-id' => 'nope' });
+    is $transport.post($ctx), Stop, '停止管线';
+    is $ctx.status, 404, '404';
+};
+
+subtest 'POST 携带会话正常' => {
+    my $ctx = post-ctx(q|{"jsonrpc":"2.0","id":3,"method":"tools/list"}|,
+                       headers => { 'mcp-session-id' => $sid });
+    $transport.post($ctx);
+    is $ctx.status, 200, '200';
+    my $r = from-json($ctx.body);
+    is $r<result><tools>.elems, 2, '工具列表';
+};
+
+subtest 'POST Accept 不完整 → 406' => {
+    my $ctx = mk-ctx('POST', headers => { accept => 'application/json',
+                                         'content-type' => 'application/json' },
+                     body => $init-req);
+    is $transport.post($ctx), Stop, '停止管线';
+    is $ctx.status, 406, '406';
+};
+
+subtest 'POST Content-Type 错误 → 415' => {
+    my $ctx = mk-ctx('POST', headers => { accept => $both, 'content-type' => 'text/plain' },
+                     body => $init-req);
+    is $transport.post($ctx), Stop, '停止管线';
+    is $ctx.status, 415, '415';
+};
+
+subtest 'GET 推送服务端消息' => {
+    ok $transport.send($sid, '{"jsonrpc":"2.0","method":"notifications/progress"}'), 'send 成功';
+    my $ctx = mk-ctx('GET', headers => { accept => 'text/event-stream', 'mcp-session-id' => $sid });
+    my $st = $transport.get($ctx);
+    is $st, Continue, '继续管线';
+    is $ctx.status, 200, '200';
+    like $ctx.content-type, /'text/event-stream'/, 'content-type';
+    ok $ctx.body ~~ Supply, 'body 是 Supply';
+
+    my @got;
+    my $blob = $ctx.body;
+    # 第一帧是立即心跳，第二帧才是 send() 写入的消息
+    react {
+        whenever $blob -> $v {
+            @got.push: $v ~~ Blob ?? $v.decode !! $v.Str;
+            done if @got.elems >= 2;
+        }
+    }
+    like @got[0], /': keepalive'/, '首帧心跳';
+    like @got[1], /'data: ' .* 'notifications/progress'/, '收到推送消息';
+};
+
+subtest 'GET 缺少 Accept → 406' => {
+    my $ctx = mk-ctx('GET', headers => { 'mcp-session-id' => $sid });
+    is $transport.get($ctx), Stop, '停止管线';
+    is $ctx.status, 406, '406';
+};
+
+subtest 'GET 未知会话 → 404' => {
+    my $ctx = mk-ctx('GET', headers => { accept => 'text/event-stream', 'mcp-session-id' => 'nope' });
+    is $transport.get($ctx), Stop, '停止管线';
+    is $ctx.status, 404, '404';
+};
+
+subtest 'DELETE 终止会话' => {
+    my $ctx = mk-ctx('DELETE', headers => { 'mcp-session-id' => $sid });
+    is $transport.delete($ctx), Continue, '继续管线';
+    is $ctx.status, 204, '204';
+
+    my $after = post-ctx(q|{"jsonrpc":"2.0","id":4,"method":"ping"}|,
+                         headers => { 'mcp-session-id' => $sid });
+    $transport.post($after);
+    is $after.status, 404, '会话已失效';
+};
+
+subtest 'install 挂载到 App' => {
+    my $app = App.new;
+    my $t2 = MCPHTTPTransport.new(:$rpc, keepalive => 5);
+    $t2.install($app);
+
+    my $req = Cro::HTTP::Request.new(method => 'POST', target => '/mcp');
+    $req.append-header('accept', $both);
+    $req.append-header('content-type', 'application/json');
+    my $res = $app.handle($req, body => $init-req.encode);
+    is $res.status, 200, '经 App 路由返回 200';
+    ok $res.header('mcp-session-id').defined, 'App 层透出会话头';
+};
+
+done-testing;

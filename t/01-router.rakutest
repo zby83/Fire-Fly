@@ -1,0 +1,81 @@
+use Test;
+use lib 'lib';
+use FireFly::Router;
+
+my Router $r .= new;
+
+my $root   = -> $ctx { 'root' };
+my $list   = -> $ctx { 'list' };
+my $me     = -> $ctx { 'me' };
+my $by-id  = -> $ctx { 'by-id' };
+my $create = -> $ctx { 'create' };
+my $files  = -> $ctx { 'files' };
+
+$r.add('GET',  '/',                $root);
+$r.add('GET',  '/users',           $list);
+$r.add('POST', '/users',           $create);
+$r.add('GET',  '/users/me',        $me);
+$r.add('GET',  '/users/{id:int}',  $by-id);
+$r.add('GET',  '/files/{*path}',   $files);
+
+subtest '静态精确命中' => {
+    my $m = $r.match('GET', '/');
+    ok $m.matched, '根路径命中';
+    ok $m.handler === $root, '拿到同一 handler';
+};
+
+subtest '静态优先于动态' => {
+    my $m = $r.match('GET', '/users/me');
+    ok $m.matched, '命中';
+    ok $m.handler === $me, '/users/me 走静态而非 {id:int}';
+};
+
+subtest '带约束的动态段' => {
+    my $ok = $r.match('GET', '/users/123');
+    ok $ok.matched, 'int 命中';
+    is $ok.params<id>, '123', '捕获到 id';
+    ok $ok.handler === $by-id, '拿到动态 handler';
+
+    my $bad = $r.match('GET', '/users/abc');
+    nok $bad.matched, 'int 约束拒绝非数字';
+};
+
+subtest 'rest 段' => {
+    my $m = $r.match('GET', '/files/a/b/c');
+    ok $m.matched, 'rest 命中';
+    is $m.params<path>, 'a/b/c', '捕获剩余路径';
+
+    nok $r.match('GET', '/files').matched, 'rest 至少需要一段';
+};
+
+subtest '405 与 Allow' => {
+    my $m = $r.match('DELETE', '/users');
+    nok $m.matched, '方法不符不算命中';
+    ok $m.method-not-allowed, '标记 405';
+    is-deeply $m.allow.sort.List, ('GET', 'POST'), 'Allow 列表';
+};
+
+subtest 'HEAD 回退 GET' => {
+    my $m = $r.match('HEAD', '/users/me');
+    ok $m.matched, 'HEAD 命中';
+    ok $m.head-fallback, '标记 head-fallback';
+    ok $m.handler === $me, '复用 GET handler';
+};
+
+subtest '尾斜杠与 query 归一' => {
+    ok $r.match('GET', '/users/').matched, '尾斜杠归一';
+    is $r.match('GET', '/users/42?x=1').params<id>, '42', '忽略 query';
+};
+
+subtest 'allowed-methods' => {
+    is-deeply $r.allowed-methods('/users'), ('GET', 'POST').List, '静态 GET/POST';
+    is-deeply $r.allowed-methods('/users/9'), ('GET',).List, '动态 GET';
+};
+
+subtest '未知约束与坏模板报错' => {
+    dies-ok { $r.add('GET', '/x/{id:regex}', -> $c { }) }, '未知约束拒绝';
+    dies-ok { $r.add('GET', '/x/{*rest}/tail', -> $c { }) }, 'rest 必须在末尾';
+    dies-ok { $r.add('GET', 'x', -> $c { }) }, '模板必须以 / 开头';
+};
+
+done-testing;

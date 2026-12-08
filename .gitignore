@@ -1,0 +1,5 @@
+lib/.precomp/
+.precomp/
+*.log
+Thumbs.db
+.DS_Store

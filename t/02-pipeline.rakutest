@@ -1,0 +1,85 @@
+use Test;
+use lib 'lib';
+use FireFly::Status;
+use FireFly::Context;
+use FireFly::Pipeline;
+
+subtest 'Context 响应助手' => {
+    my $ctx = Context.new(method => 'GET', path => '/');
+    is $ctx.text('hi'), Continue, 'text 返回 Continue';
+    is $ctx.body, 'hi', 'body';
+    is $ctx.content-type, 'text/plain; charset=utf-8', 'text/plain';
+
+    $ctx.html('<b>x</b>');
+    is $ctx.content-type, 'text/html; charset=utf-8', 'text/html';
+
+    $ctx.json({ a => 1 });
+    is $ctx.content-type, 'application/json; charset=utf-8', 'json';
+    is $ctx.body, '{"a":1}', 'json 编码';
+
+    $ctx.redirect('/next');
+    is $ctx.status, 302, 'redirect 302';
+    is $ctx.headers<location>, '/next', 'location 头';
+
+    is $ctx.halt(:status(418), :msg('tea')), Stop, 'halt 返回 Stop';
+    is $ctx.status, 418, 'halt 状态码';
+};
+
+subtest 'phase 排序（Setup -> Features -> Fallback -> core）' => {
+    my @order;
+    my $p = Pipeline.new;
+    $p.intercept('Fallback', -> $ctx, &next { @order.push('fallback'); &next($ctx) });
+    $p.intercept('Setup',    -> $ctx, &next { @order.push('setup');    &next($ctx) });
+    $p.intercept('Features', -> $ctx, &next { @order.push('features'); &next($ctx) });
+    $p.compile(-> $ctx { @order.push('core'); Continue });
+
+    my $st = $p.run(Context.new);
+    is-deeply @order, ['setup', 'features', 'fallback', 'core'], '洋葱顺序正确';
+    is $st, Continue, '返回核心状态';
+};
+
+subtest 'Stop 短路' => {
+    my @order;
+    my $p = Pipeline.new;
+    $p.intercept('Setup', -> $ctx, &next { @order.push('setup'); Stop });
+    $p.intercept('Call',  -> $ctx, &next { @order.push('call');  &next($ctx) });
+    $p.compile(-> $ctx { @order.push('core'); Continue });
+
+    $p.run(Context.new);
+    is-deeply @order, ['setup'], 'Stop 之后不再执行';
+};
+
+subtest 'Restart 重跑并重置响应' => {
+    my $seen = 0;
+    my @core-runs;
+    my $p = Pipeline.new;
+    $p.intercept('Routing', -> $ctx, &next {
+        $seen++;
+        if $seen == 1 {
+            $ctx.text('dirty');
+            Restart;
+        }
+        else {
+            &next($ctx);
+        }
+    });
+    $p.compile(-> $ctx { @core-runs.push($ctx.body); Continue });
+
+    my $st = $p.run(Context.new);
+    is $st, Continue, '最终 Continue';
+    is $seen, 2, '中间件执行两次';
+    is-deeply @core-runs, [Any], '重跑前 body 已清空，核心只跑一次';
+};
+
+subtest 'Restart 超限报错' => {
+    my $p = Pipeline.new(max-restarts => 3);
+    $p.intercept('Routing', -> $ctx, &next { Restart });
+    $p.compile(-> $ctx { Continue });
+    dies-ok { $p.run(Context.new) }, '超过上限中断';
+};
+
+subtest '未编译运行时报错' => {
+    dies-ok { Pipeline.new.run(Context.new) }, '未 compile 直接 run';
+};
+
+done-testing;

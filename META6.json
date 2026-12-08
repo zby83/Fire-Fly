@@ -1,0 +1,30 @@
+{
+  "name": "FireFly",
+  "version": "0.1.0",
+  "authors": ["Rakuish"],
+  "license": "Artistic-2.0",
+  "description": "A small, Cro-based web framework with an onion pipeline and segment-based routing.",
+  "provides": {
+    "FireFly::Status": "lib/FireFly/Status.rakumod",
+    "FireFly::Context": "lib/FireFly/Context.rakumod",
+    "FireFly::Handler": "lib/FireFly/Handler.rakumod",
+    "FireFly::Router": "lib/FireFly/Router.rakumod",
+    "FireFly::Pipeline": "lib/FireFly/Pipeline.rakumod",
+    "FireFly::Adapter::Cro": "lib/FireFly/Adapter/Cro.rakumod",
+    "FireFly::App": "lib/FireFly/App.rakumod",
+    "FireFly::RPC::JSONRPC": "lib/FireFly/RPC/JSONRPC.rakumod",
+    "FireFly::MCP": "lib/FireFly/MCP.rakumod",
+    "FireFly::SSE": "lib/FireFly/SSE.rakumod",
+    "FireFly::Middleware::AccessLog": "lib/FireFly/Middleware/AccessLog.rakumod"
+  },
+  "bin": [
+    "bin/firefly"
+  ],
+  "depends": [
+    "JSON::Fast",
+    "Cro::HTTP"
+  ],
+  "test-depends": [
+    "Test"
+  ]
+}

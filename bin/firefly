@@ -1,0 +1,38 @@
+#!/usr/bin/env raku
+use v6.d;
+use Cro::HTTP::Server;
+use FireFly::Middleware::AccessLog;
+
+# 启动一个导出 sub app 的 FireFly 应用模块：
+#   firefly MyApp --host=127.0.0.1 --port=3000
+# app 需返回 FireFly::App（或任意 Cro application / transform）。
+sub MAIN(
+    Str $module,                # 应用模块名，如 MyApp
+    Str :$host = '127.0.0.1',
+    Int :$port = 3000,
+    Bool :$log = True,          # 是否启用访问日志（应用需支持 intercept）
+) {
+    my $app = load-app($module);
+
+    if $log && $app.can('intercept') {
+        $app.intercept('Monitoring', access-log());
+    }
+
+    my $application = $app.can('as-transform') ?? $app.as-transform !! $app;
+
+    my $server = Cro::HTTP::Server.new(:$host, :$port, :$application);
+    $server.start;
+    say "listening on http://$host:$port";
+
+    react {
+        whenever signal(SIGINT)  { $server.stop; done }
+        whenever signal(SIGTERM) { $server.stop; done }
+    }
+}
+
+sub load-app(Str $module --> Any) {
+    require ::($module);
+    my $sym = ::($module).WHO<EXPORT>.WHO<DEFAULT>.WHO{'&app'};
+    die "module '$module' does not export sub app" unless $sym.defined;
+    $sym()
+}

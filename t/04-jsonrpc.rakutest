@@ -1,0 +1,114 @@
+use Test;
+use lib 'lib';
+
+use Cro::HTTP::Request;
+use FireFly::Status;
+use FireFly::App;
+use FireFly::RPC::JSONRPC;
+
+my $rpc = JSONRPC.new;
+$rpc.register('add', -> $params, $ctx { $params<a> + ($params<b> // 0) });
+$rpc.register('echo', -> $params, $ctx { $params });
+$rpc.register('notify', -> $params, $ctx { 'ignored' });
+$rpc.register('boom', -> $params, $ctx { die 'kaboom' });
+$rpc.register('custom-error', -> $params, $ctx {
+    die JSONRPCError.new(:code(42), :message('custom'), :data('detail'));
+});
+
+sub call(Str $json --> Any) {
+    $rpc.handle-payload($json)
+}
+
+subtest '单条调用' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"add","params":{"a":2,"b":3}}|);
+    is $r<jsonrpc>, '2.0', 'jsonrpc 版本';
+    is $r<id>, 1, 'id 回显';
+    is $r<result>, 5, 'result';
+    ok !($r<error>:exists), '无 error';
+};
+
+subtest '位置参数' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":"x","method":"echo","params":[1,2]}|);
+    is-deeply $r<result>, [1, 2], '数组参数原样回显';
+    is $r<id>, 'x', '字符串 id';
+};
+
+subtest '通知无响应' => {
+    my $r = call(q|{"jsonrpc":"2.0","method":"notify","params":{}}|);
+    ok !$r.defined, '通知不产生响应';
+};
+
+subtest '批量请求' => {
+    my $r = call(q|[{"jsonrpc":"2.0","id":1,"method":"add","params":{"a":1,"b":1}},{"jsonrpc":"2.0","method":"notify"},{"jsonrpc":"2.0","id":2,"method":"echo","params":"hi"}]|);
+    is $r.elems, 2, '通知被过滤';
+    is $r[0]<result>, 2, '第一条结果';
+    is $r[1]<id>, 2, '第二条 id';
+};
+
+subtest '空批量是无效请求' => {
+    my $r = call('[]');
+    is $r<error><code>, -32600, 'Invalid Request';
+};
+
+subtest '解析错误' => {
+    my $r = call('{not json');
+    is $r<error><code>, -32700, 'Parse error';
+    ok !$r<id>.defined, 'id 为 null';
+};
+
+subtest '无效请求' => {
+    my $r = call(q|{"jsonrpc":"1.0","id":1,"method":"add"}|);
+    is $r<error><code>, -32600, '版本错误';
+    my $r2 = call(q|{"jsonrpc":"2.0","id":1}|);
+    is $r2<error><code>, -32600, '缺 method';
+};
+
+subtest '方法不存在' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"nope"}|);
+    is $r<error><code>, -32601, 'Method not found';
+};
+
+subtest '参数类型非法' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"add","params":"oops"}|);
+    is $r<error><code>, -32602, 'Invalid params';
+};
+
+subtest '处理器异常' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"boom"}|);
+    is $r<error><code>, -32603, 'Internal error';
+    like $r<error><data>, /'kaboom'/, '附带原始错误';
+};
+
+subtest '自定义错误' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"custom-error"}|);
+    is $r<error><code>, 42, '自定义 code';
+    is $r<error><message>, 'custom', '自定义 message';
+    is $r<error><data>, 'detail', '自定义 data';
+};
+
+subtest '重复注册报错' => {
+    throws-like { $rpc.register('add', -> $p, $c { }) }, Exception, '重复方法名';
+};
+
+subtest 'HTTP 集成' => {
+    my $app = App.new;
+    $app.add('POST', '/rpc', $rpc.handler);
+    $app.compile;
+
+    my $res = $app.handle(
+        Cro::HTTP::Request.new(method => 'POST', target => '/rpc', http-version => '1.1'),
+        body => q|{"jsonrpc":"2.0","id":7,"method":"add","params":{"a":4,"b":5}}|.encode,
+    );
+    is $res.status, 200, '状态码';
+    like $res.content-type.Str, /'application/json'/, 'content-type';
+    is $res.body.result<result>, 9, 'result';
+
+    my $n = $app.handle(
+        Cro::HTTP::Request.new(method => 'POST', target => '/rpc', http-version => '1.1'),
+        body => q|{"jsonrpc":"2.0","method":"notify"}|.encode,
+    );
+    is $n.status, 202, '通知返回 202';
+    is $n.body-blob.result.elems, 0, '无响应体';
+};
+
+done-testing;
