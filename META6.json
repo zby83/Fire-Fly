@@ -1,6 +1,6 @@
 {
   "name": "FireFly",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "authors": ["Rakuish"],
   "license": "Artistic-2.0",
   "description": "A small, Cro-based web framework with an onion pipeline and segment-based routing.",
@@ -16,6 +16,7 @@
     "FireFly::MCP": "lib/FireFly/MCP.rakumod",
     "FireFly::SSE": "lib/FireFly/SSE.rakumod",
     "FireFly::SSE::Broker": "lib/FireFly/SSE/Broker.rakumod",
+    "FireFly::GRPC::Web": "lib/FireFly/GRPC/Web.rakumod",
     "FireFly::WebSocket": "lib/FireFly/WebSocket.rakumod",
     "FireFly::Metrics": "lib/FireFly/Metrics.rakumod",
     "FireFly::Middleware::Metrics": "lib/FireFly/Middleware/Metrics.rakumod",

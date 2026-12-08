@@ -80,8 +80,8 @@ v1.0.0 起，下列「承诺面」内的公开 API 按 SemVer 管理：只允许
 
 ### 承诺面
 
-- 模块与导出：`FireFly::App`、`FireFly::Context`、`FireFly::Router`、`FireFly::Status`、`FireFly::Pipeline`、`FireFly::Adapter::Cro`、`FireFly::WebSocket`、`FireFly::SSE`、`FireFly::SSE::Broker`、`FireFly::RPC::JSONRPC`、`FireFly::MCP`、`FireFly::Metrics`、`FireFly::Session`、`FireFly::KeepAlive`、`FireFly::Shutdown`，以及各 `FireFly::Middleware::*` 的 `is export` 子例程。
-- 方法签名：`App.add` / `App.intercept` / `App.as-transform`、`Context` 的请求读取与响应助手、`Router.add`、`JSONRPC.register` / `JSONRPC.handler`、MCP 的 `tool` / `resource` / `prompt` / `install`、SSE 的 `sse-event` / `sse-response`、`SSEBroker.publish` / `subscribe` / `stream`、`web-socket`、`ws-jsonrpc`。
+- 模块与导出：`FireFly::App`、`FireFly::Context`、`FireFly::Router`、`FireFly::Status`、`FireFly::Pipeline`、`FireFly::Adapter::Cro`、`FireFly::WebSocket`、`FireFly::SSE`、`FireFly::SSE::Broker`、`FireFly::RPC::JSONRPC`、`FireFly::MCP`、`FireFly::Metrics`、`FireFly::Session`、`FireFly::KeepAlive`、`FireFly::Shutdown`、`FireFly::GRPC::Web`（v1.1.0 新增），以及各 `FireFly::Middleware::*` 的 `is export` 子例程。
+- 方法签名：`App.add` / `App.intercept` / `App.as-transform`、`Context` 的请求读取与响应助手、`Router.add`、`JSONRPC.register` / `JSONRPC.handler`、MCP 的 `tool` / `resource` / `prompt` / `install`、SSE 的 `sse-event` / `sse-response`、`SSEBroker.publish` / `subscribe` / `stream`、`web-socket`、`ws-jsonrpc`、`GRPCWeb.add` / `install` / `handler` 与 `grpc-frame` / `grpc-trailer-frame` / `grpc-parse-frames`。
 - CLI：`bin/firefly` 的位置参数与已有命名参数（`--host` / `--port` / `--keep-alive` / `--drain-timeout` 等），`firefly new` 的生成目录结构与 `--force` 语义。
 - 协议契约：JSON-RPC 2.0 错误码与响应形状、MCP 版本协商与 `Mcp-Session-Id`、SSE 事件格式与 `Last-Event-ID` 续传、WS 关闭码 1002 / 1009 / 1001。
 - 指标名与标签：`firefly_*` 系列的名称、类型与标签键。

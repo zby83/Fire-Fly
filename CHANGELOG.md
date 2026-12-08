@@ -2,6 +2,20 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.1.0 — gRPC-Web 适配
+
+### 新增
+
+- `FireFly::GRPC::Web`：gRPC-Web 一元与服务端流适配，protobuf 负载按原始字节透传，不依赖第三方 protobuf 运行时。
+- 支持二进制 `application/grpc-web` / `application/grpc-web+proto` 与 base64 文本 `application/grpc-web-text` / `application/grpc-web-text+proto`。
+- 响应追加 trailer 帧（`0x80` + `grpc-status` / `grpc-message`）；处理器异常、方法不存在、压缩消息、非法帧分别映射为 gRPC 状态 13 / 12。
+- 导出帧助手 `grpc-frame`、`grpc-trailer-frame`、`grpc-parse-frames` 与异常类型 `X::FireFly::GRPC`。
+- `t/26-grpc-web` 覆盖帧编解码、一元、文本模式、服务端流、错误状态与真实 HTTP 集成。
+
+### 兼容性
+
+- 纯新增，`docs/RELEASE.md` 第 5 节承诺面内的既有 API 未变更。
+
 ## v1.0.0 — API 冻结
 
 ### 冻结

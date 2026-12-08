@@ -1,0 +1,291 @@
+use Test;
+use lib 'lib';
+
+use Base64;
+use Cro::HTTP::Client;
+use Cro::HTTP::Server;
+use FireFly::App;
+use FireFly::Context;
+use FireFly::GRPC::Web;
+use FireFly::Status;
+
+class FakeRequest {
+    has %.h;
+    method header($name) { %!h{$name.lc} }
+}
+
+sub make-ctx(Str:D $path, $body, Str :$ct = 'application/grpc-web+proto' --> Context) {
+    my $ctx = Context.new(
+        request         => FakeRequest.new(h => %(content-type => $ct)),
+        method          => 'POST',
+        path            => $path,
+        original-target => $path,
+        request-body    => $body,
+    );
+    $ctx.set-params(%(grpc-path => $path.subst(/^ '/'+/, '')));
+    $ctx
+}
+
+sub body-bytes($ctx --> Blob) {
+    my $b = $ctx.body;
+    $b ~~ Str ?? $b.encode('utf-8') !! $b
+}
+
+sub ctx-frames($ctx --> List) {
+    my $body = body-bytes($ctx);
+    if $ctx.content-type.contains('grpc-web-text') {
+        $body = decode-base64($body.decode('utf-8'), :bin);
+    }
+    grpc-parse-frames($body)
+}
+
+sub data-frames($ctx --> List) {
+    ctx-frames($ctx).grep({ ($_<flag> +& 0x80) == 0 }).List
+}
+
+sub trailer-text($ctx --> Str) {
+    my $t = ctx-frames($ctx).first({ ($_<flag> +& 0x80) != 0 });
+    $t.defined ?? $t<data>.decode('utf-8') !! ''
+}
+
+# 收集流式响应体直到流关闭；超时返回已收到的部分
+sub collect-body(Supply $s, Numeric $timeout = 3 --> Blob) {
+    my Buf $buf = Buf.new;
+    my $closed = Promise.new;
+    my $src = $s.on-close({ $closed.keep });
+    react {
+        whenever $src -> $chunk {
+            $buf.append($chunk ~~ Blob ?? $chunk !! $chunk.encode('utf-8'));
+        }
+        whenever $closed { done }
+        whenever Promise.in($timeout) { done }
+    }
+    $buf
+}
+
+subtest '帧编解码' => {
+    my $frame = grpc-frame('hi'.encode);
+    is-deeply $frame.list, (0, 0, 0, 0, 2, 104, 105), '5 字节头 + 负载';
+
+    my @frames = grpc-parse-frames($frame);
+    is @frames.elems, 1, '一帧';
+    is @frames[0]<flag>, 0, '数据帧标志';
+    is @frames[0]<data>.decode, 'hi', '负载';
+
+    my $zero = grpc-frame(Buf.new);
+    is $zero.bytes, 5, '空消息仍占 5 字节头';
+    is grpc-parse-frames($zero)[0]<data>.bytes, 0, '空负载';
+
+    my $two = grpc-frame('a'.encode) ~ grpc-frame('b'.encode);
+    my @both = grpc-parse-frames($two);
+    is @both.elems, 2, '连续两帧';
+    is @both.map({ $_<data>.decode }).join(','), 'a,b', '顺序保持';
+
+    dies-ok { grpc-parse-frames(Buf.new(0, 0)) }, '头部截断抛异常';
+    dies-ok { grpc-parse-frames(Buf.new(0, 0, 0, 0, 5, 1)) }, '负载截断抛异常';
+};
+
+subtest 'trailer 帧' => {
+    my $ok = grpc-trailer-frame(0);
+    my @f = grpc-parse-frames($ok);
+    is @f[0]<flag>, 0x80, 'trailer 标志';
+    is @f[0]<data>.decode, "grpc-status: 0\r\n", '成功 trailer';
+
+    my $err = grpc-trailer-frame(13, "boom!\n中文");
+    my Str $text = grpc-parse-frames($err)[0]<data>.decode;
+    like $text, /'grpc-status: 13'/, '状态码';
+    like $text, /'grpc-message: boom!'/, '百分号编码前可读部分';
+    unlike $text, /"中文"/, '非 ASCII 已百分号编码';
+    like $text, / '%0A' /, '换行被编码';
+};
+
+subtest '一元成功（二进制）' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { $req });
+    my $ctx = make-ctx('/demo.Echo/Echo', grpc-frame('hello'.encode));
+
+    my $st = $g.handler()($ctx);
+    is $st, Continue, '返回 Continue';
+    is $ctx.status, 200, 'HTTP 200';
+    is $ctx.content-type, 'application/grpc-web+proto', 'content-type';
+    is $ctx.headers<grpc-accept-encoding>, 'identity', '声明 identity 编码';
+
+    my @data = data-frames($ctx);
+    is @data.elems, 1, '一条响应消息';
+    is @data[0]<data>.decode, 'hello', '回显负载';
+    is trailer-text($ctx), "grpc-status: 0\r\n", '成功 trailer';
+};
+
+subtest '一元成功（text 模式）' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { 'pong'.encode });
+    my Str $req-body = encode-base64(grpc-frame('ping'.encode), :str);
+    my $ctx = make-ctx('/demo.Echo/Echo', $req-body, ct => 'application/grpc-web-text+proto');
+
+    my $st = $g.handler()($ctx);
+    is $st, Continue, '返回 Continue';
+    is $ctx.content-type, 'application/grpc-web-text+proto', 'text 响应类型';
+    ok $ctx.body ~~ Str, '响应体为 base64 文本';
+
+    my @data = data-frames($ctx);
+    is @data.elems, 1, '一条响应消息';
+    is @data[0]<data>.decode, 'pong', '解码后的负载';
+    is trailer-text($ctx), "grpc-status: 0\r\n", '成功 trailer';
+};
+
+subtest '处理器异常' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { die 'boom' });
+    my $ctx = make-ctx('/demo.Echo/Echo', grpc-frame('x'.encode));
+
+    $g.handler()($ctx);
+    is $ctx.status, 200, 'gRPC 错误仍走 HTTP 200';
+    is $ctx.headers<grpc-status>, '13', 'grpc-status 头';
+    like $ctx.headers<grpc-message>, /'boom'/, 'grpc-message 头';
+    my @data = data-frames($ctx);
+    is @data.elems, 0, '无数据帧';
+    like trailer-text($ctx), /'grpc-status: 13'/, 'trailer 状态';
+    like trailer-text($ctx), /'grpc-message: boom'/, 'trailer 消息';
+};
+
+subtest '方法不存在' => {
+    my $g = GRPCWeb.new;
+    my $ctx = make-ctx('/demo.Echo/Missing', grpc-frame('x'.encode));
+    $g.handler()($ctx);
+    like trailer-text($ctx), /'grpc-status: 12'/, 'UNIMPLEMENTED';
+    like trailer-text($ctx), /'method not found'/, '消息';
+};
+
+subtest '请求体校验' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { $req });
+    my $h = $g.handler;
+
+    my $truncated = make-ctx('/demo.Echo/Echo', Buf.new(0, 0, 0));
+    $h($truncated);
+    like trailer-text($truncated), /'grpc-status: 13'/, '截断帧返回 13';
+    like trailer-text($truncated), /'malformed request frame'/, '说明原因';
+
+    my $empty = make-ctx('/demo.Echo/Echo', Buf.new);
+    $h($empty);
+    like trailer-text($empty), /'exactly one message, got 0'/, '缺少消息';
+
+    my $multi = make-ctx('/demo.Echo/Echo',
+        grpc-frame('a'.encode) ~ grpc-frame('b'.encode));
+    $h($multi);
+    like trailer-text($multi), /'exactly one message, got 2'/, '一元请求不能带多条消息';
+
+    my $compressed = make-ctx('/demo.Echo/Echo', grpc-frame('a'.encode, :flag(0x01)));
+    $h($compressed);
+    like trailer-text($compressed), /'grpc-status: 12'/, '压缩消息不支持';
+
+    my $trailer = make-ctx('/demo.Echo/Echo', grpc-trailer-frame(0));
+    $h($trailer);
+    like trailer-text($trailer), /'unexpected trailer frame'/, '请求中不接受 trailer 帧';
+
+    my $bad-b64 = make-ctx('/demo.Echo/Echo', '!!!not-base64!!!',
+        ct => 'application/grpc-web-text');
+    $h($bad-b64);
+    like trailer-text($bad-b64), /'invalid base64'/, '非法 base64';
+
+    my $wrong = make-ctx('/demo.Echo/Echo', grpc-frame('a'.encode), ct => 'application/json');
+    my $st = $h($wrong);
+    is $st, Stop, '非 gRPC content-type 终止';
+    is $wrong.status, 415, '415';
+};
+
+subtest '服务端流' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Stream', -> Blob $req, $ctx {
+        Supply.from-list(['one'.encode, 'two'.encode, 'three'.encode])
+    });
+    my $ctx = make-ctx('/demo.Echo/Stream', grpc-frame('go'.encode));
+    my $st = $g.handler()($ctx);
+
+    is $st, Continue, '返回 Continue';
+    is $ctx.status, 200, 'HTTP 200';
+    ok $ctx.body ~~ Supply, 'body 为 Supply';
+
+    my $body = collect-body($ctx.body);
+    my @frames = grpc-parse-frames($body);
+    is @frames.grep({ ($_<flag> +& 0x80) == 0 }).elems, 3, '三条数据帧';
+    is @frames.grep({ ($_<flag> +& 0x80) == 0 }).map({ $_<data>.decode }).join(','),
+       'one,two,three', '消息顺序';
+    is @frames.tail<flag>, 0x80, '末尾为 trailer';
+    like @frames.tail<data>.decode, /'grpc-status: 0'/, '成功 trailer';
+};
+
+subtest '服务端流（text 模式）' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Stream', -> Blob $req, $ctx {
+        Supply.from-list(['a'.encode, 'b'.encode])
+    });
+    my Str $req-body = encode-base64(grpc-frame(Buf.new), :str);
+    my $ctx = make-ctx('/demo.Echo/Stream', $req-body, ct => 'application/grpc-web-text+proto');
+    $g.handler()($ctx);
+
+    my $raw = collect-body($ctx.body).decode('utf-8');
+    my @frames = grpc-parse-frames(decode-base64($raw, :bin));
+    is @frames.grep({ ($_<flag> +& 0x80) == 0 }).map({ $_<data>.decode }).join(','),
+       'a,b', '逐帧 base64 后仍可解码';
+    like @frames.tail<data>.decode, /'grpc-status: 0'/, '成功 trailer';
+};
+
+subtest '服务端流出错' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Stream', -> Blob $req, $ctx {
+        supply { emit 'first'.encode; die 'stream boom' }
+    });
+    my $ctx = make-ctx('/demo.Echo/Stream', grpc-frame(Buf.new));
+    $g.handler()($ctx);
+
+    my @frames = grpc-parse-frames(collect-body($ctx.body));
+    is @frames.grep({ ($_<flag> +& 0x80) == 0 }).elems, 1, '出错前已发出的消息保留';
+    is @frames.tail<flag>, 0x80, 'trailer 收尾';
+    like @frames.tail<data>.decode, /'grpc-status: 13'/, '错误状态';
+    like @frames.tail<data>.decode, /'stream boom'/, '错误消息';
+};
+
+subtest '真实 HTTP 集成' => {
+    my $port = 26000 + (^1000).pick;
+    my $app = App.new;
+    my $grpc = GRPCWeb.new;
+    $grpc.add('demo.Echo/Echo', -> Blob $req, $ctx { $req });
+    $grpc.add('demo.Echo/Stream', -> Blob $req, $ctx {
+        Supply.from-list(['x'.encode, 'y'.encode])
+    });
+    $grpc.install($app);
+
+    my $server = Cro::HTTP::Server.new(
+        host        => '127.0.0.1',
+        :$port,
+        application => $app.as-transform,
+    );
+    $server.start;
+
+    my $res = await Cro::HTTP::Client.post(
+        "http://127.0.0.1:$port/demo.Echo/Echo",
+        content-type => 'application/grpc-web+proto',
+        body         => grpc-frame('hello'.encode),
+    );
+    is $res.status, 200, '一元 HTTP 200';
+    is $res.content-type, 'application/grpc-web+proto', '响应类型';
+    my @frames = grpc-parse-frames($res.body-blob.result);
+    is @frames[0]<data>.decode, 'hello', '负载回显';
+    like @frames.tail<data>.decode, /'grpc-status: 0'/, '成功 trailer';
+
+    my $stream = await Cro::HTTP::Client.post(
+        "http://127.0.0.1:$port/demo.Echo/Stream",
+        content-type => 'application/grpc-web+proto',
+        body         => grpc-frame(Buf.new),
+    );
+    my @sf = grpc-parse-frames($stream.body-blob.result);
+    is @sf.grep({ ($_<flag> +& 0x80) == 0 }).map({ $_<data>.decode }).join(','),
+       'x,y', '流式返回两条消息';
+    like @sf.tail<data>.decode, /'grpc-status: 0'/, '流式成功 trailer';
+
+    $server.stop;
+};
+
+done-testing;
+

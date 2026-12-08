@@ -7,7 +7,7 @@
   </picture>
 </p>
 
-基于 Cro::HTTP 的小型 FireFly 框架：段匹配路由 + 洋葱中间件 + JSON-RPC 2.0 / MCP / SSE / WebSocket，内置静态文件、CORS 与 gzip 压缩。
+基于 Cro::HTTP 的小型 FireFly 框架：段匹配路由 + 洋葱中间件 + JSON-RPC 2.0 / MCP / SSE / WebSocket / gRPC-Web，内置静态文件、CORS 与 gzip 压缩。
 
 后续计划见 [ROADMAP.md](ROADMAP.md)。
 
@@ -330,6 +330,31 @@ $app.add('GET', '/ws', -> $ctx {
 - `max-message-size => N`：入站单条消息字节上限，默认 0 不限制；超限以 `1009 message too big` 关闭连接，该消息不会投递给 `$session.messages`。
 - 入站解析出现协议错误时以 `1002 protocol error` 关闭连接。
 - 适配层会识别升级请求并跳过请求体缓冲，`body-byte-stream` 直接交给帧管线。
+
+### gRPC-Web（FireFly::GRPC::Web）
+
+按原始 protobuf 字节透传的一元 + 服务端流适配，不依赖第三方 protobuf 运行时：
+
+```raku
+use FireFly::GRPC::Web;
+
+my $grpc = GRPCWeb.new;
+$grpc.add('helloworld.Greeter/SayHello', -> Blob $request, $ctx {
+    'hello'.encode                    # 返回 Blob：一元响应
+});
+$grpc.add('helloworld.Greeter/ListNames', -> Blob $request, $ctx {
+    Supply.from-list([...])           # 返回 Supply：服务端流
+});
+$grpc.install($app);                  # 默认接管 POST /{*grpc-path}
+```
+
+- 请求 `Content-Type` 接受 `application/grpc-web+proto`（二进制）与 `application/grpc-web-text+proto`（base64），`+proto` 可省略；其余类型返回 415。
+- 帧格式为 5 字节头（1 字节标志 + 4 字节大端长度）+ 负载；响应数据帧后追加 trailer 帧（标志 `0x80`），内含 `grpc-status` / `grpc-message`。
+- 一元处理器返回 `Blob`（或 `Str`，按 UTF-8 编码）；服务端流返回 `Supply`，逐条消息输出，正常结束或出错都会补上 trailer。
+- 错误码：处理器异常 13（INTERNAL），方法不存在 12（UNIMPLEMENTED），压缩消息与非法请求帧 13；gRPC 级错误仍使用 HTTP 200，状态在 trailer 中。
+- `install($app, :prefix('/grpc'))` 可把路由收窄到 `/grpc/...`，避免默认的 `POST /{*grpc-path}` 接管全部 POST。
+- 浏览器配合时，用 CORS 中间件放行 `POST`、`content-type`、`x-grpc-web` 等请求头，并 `expose-headers => ['grpc-status', 'grpc-message']`。
+- 帧助手 `grpc-frame` / `grpc-trailer-frame` / `grpc-parse-frames` 可直接用于网关或测试。
 
 ### 指标（FireFly::Metrics）
 
@@ -658,6 +683,7 @@ raku -Ilib t\22-mcp-http-conformance.rakutest
 raku -Ilib t\23-generate.rakutest
 raku -Ilib t\24-longlived.rakutest
 raku -Ilib t\25-http-body.rakutest
+raku -Ilib t\26-grpc-web.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：
@@ -670,7 +696,7 @@ CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-late
 
 ## 限制（v1 明确不做）
 
-- 无原生 gRPC / GraphQL / Protobuf 支持。
+- 无原生 gRPC / GraphQL / Protobuf 支持；gRPC-Web 仅按原始字节透传，不做消息压缩与 deadline 传播。
 - 路由器仅段匹配 + 约束白名单，不支持运行时正则。
 - WebSocket 为单条连接内的帧级收发，不含房间/广播模型；需要广播请自行维护会话集合并调用 `send`，可参考示例应用的 `/ws` 广播实现。
 - 会话存储在进程内存中，多进程/重启不共享；需要分布式会话请替换存储实现。
