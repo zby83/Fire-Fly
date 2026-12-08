@@ -2,6 +2,28 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.2.0 — MCP 2025-06-18
+
+### 新增
+
+- `completion/complete`：`MCP.completion(&handler)` 注册补全处理器；处理器返回值列表时自动包装为 `completion.values`，也可直接返回含 `completion`（`values` / `total` / `hasMore`）的 Hash。参数缺失返回 `-32602`，未注册处理器返回 `-32601`。
+- `initialize` 在协商版本为 `2025-06-18` 且已注册补全处理器时声明 `completions` 能力；低版本不声明。
+- 工具 `outputSchema`：`MCP.tool(..., output-schema => %(...))`，`tools/list` 会带出 `outputSchema`；`tools/call` 成功且结果为 Hash / List 时附带 `structuredContent`。
+- `elicitation`：`MCP.elicit($ctx, $message, %requested-schema, :$timeout)` 向客户端下发 `elicitation/create` 并返回等待响应的 Promise（`action` / `content`）。
+  - 工具处理器声明第二个参数 `$ctx` 即可使用；既有 `-> %args { ... }` 形式不受影响。
+  - HTTP 传输经 `GET /mcp` SSE 流下发请求，客户端响应用新的 `POST /mcp`（返回 `202`）回执；WS 传输直接以文本帧下发与回收。
+  - `JSONRPC.request-client` / `handle-response` 提供通用的服务端 → 客户端请求与响应配对，超时或出站通道关闭以 `-32603` 结束等待。
+- `MCP.elicit-timeout`：默认 60 秒，可按实例覆盖。
+
+### 变更
+
+- WebSocket 传输对每条入站消息改为独立任务分发（`start { ... }`），避免处理器等待客户端响应时阻塞入站 Supply 造成死锁。
+- MCP `initialize` 的 `completion/complete` 注册与 `tools/call` 上下文透传对既有行为无影响。
+
+### 兼容性
+
+- 仅新增：`MCP.tool` / `MCP.install` / `JSONRPC` 既有签名与语义不变；`t/06`、`t/19`、`t/22` 覆盖新方法，全量测试通过。
+
 ## v1.1.5 — WebSocket 基准
 
 ### 新增

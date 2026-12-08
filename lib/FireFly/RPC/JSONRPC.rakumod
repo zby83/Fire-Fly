@@ -23,12 +23,79 @@ class JSONRPC is export {
 
     has %.methods;
 
+    # 服务端 → 客户端请求（MCP elicitation 等）的等待表与超时
+    has %!pending;
+    has Lock $!pending-lock .= new;
+    has Int $!seq = 0;
+    has Numeric $.request-timeout = 60;
+
     method register(Str:D $name, &code --> Nil) {
         die "duplicate JSON-RPC method '$name'" if %!methods{$name}:exists;
         %!methods{$name} = &code;
     }
 
     method method-names(--> List) { %!methods.keys.sort.List }
+
+    # 发起服务端 → 客户端请求并返回 Promise：客户端回 result 时 keep，回 error 或超时 break。
+    # 传输层需在 $ctx.attrs<jsonrpc-outbound> 注入 -> Str $json --> Bool 的发送器。
+    method request-client($ctx, Str:D $method, $params = Nil, Numeric :$timeout --> Promise) {
+        my $sender = $ctx.defined ?? $ctx.attrs<jsonrpc-outbound> !! Nil;
+        die 'request-client requires a context with jsonrpc-outbound' without $sender;
+
+        my $id = 'srv-' ~ (++$!seq);
+        my $promise = Promise.new;
+        $!pending-lock.protect: { %!pending{$id} = $promise };
+
+        my %msg = jsonrpc => '2.0', id => $id, method => $method;
+        %msg<params> = $params if $params.defined;
+        my $sent = try { $sender(to-json(%msg, :!pretty)) };
+        unless $sent {
+            $!pending-lock.protect: { %!pending{$id}:delete };
+            $promise.break(JSONRPCError.new(:code(-32603), :message('outbound channel closed')));
+            return $promise;
+        }
+
+        my $limit = $timeout // $!request-timeout;
+        if $limit > 0 {
+            Promise.in($limit).then: {
+                my $pending = $!pending-lock.protect: {
+                    my $found = %!pending{$id};
+                    %!pending{$id}:delete if $found.defined;
+                    $found;
+                };
+                $pending.break(JSONRPCError.new(:code(-32603), :message('timeout'))) with $pending;
+            }
+        }
+        $promise;
+    }
+
+    # 处理客户端返回的响应（无 method，带 id 与 result/error）；未匹配到等待中的请求返回 False
+    method handle-response($msg --> Bool) {
+        return False unless $msg ~~ Hash;
+        my $id = $msg<id>;
+        return False unless $id.defined;
+
+        my $promise = $!pending-lock.protect: {
+            my $found = %!pending{$id};
+            %!pending{$id}:delete if $found.defined;
+            $found;
+        };
+        return False without $promise;
+
+        if $msg<error>:exists {
+            my %e = $msg<error> ~~ Hash ?? $msg<error> !! %();
+            my $code = (%e<code> ~~ Numeric) ?? %e<code>.Int !! %ERROR<internal-error>;
+            $promise.break(JSONRPCError.new(
+                :$code,
+                :message(((%e<message> // 'Client error') ~ '')),
+                :data(%e<data>),
+            ));
+        }
+        else {
+            $promise.keep($msg<result>);
+        }
+        True;
+    }
 
     # 返回可直接交给 App.add('POST', '/rpc', $rpc.handler) 的处理器
     method handler(--> Callable) {
@@ -71,6 +138,13 @@ class JSONRPC is export {
         my %r = $req;
         return self!error(Any, %ERROR<invalid-request>, 'Invalid Request')
             unless (%r<jsonrpc> ~~ Str) && %r<jsonrpc> eq '2.0';
+
+        # 客户端对本服务端所发请求的响应（MCP elicitation 等）：无 method，有 id 与 result/error
+        if !(%r<method>:exists) && (%r<id>:exists)
+           && ((%r<result>:exists) || (%r<error>:exists)) {
+            self.handle-response(%r);
+            return Nil;
+        }
 
         my $method = (%r<method> ~~ Str) ?? %r<method> !! '';
         return self!error(Any, %ERROR<invalid-request>, 'Invalid Request')
@@ -138,13 +212,19 @@ sub ws-jsonrpc(Context $ctx, JSONRPC:D $rpc, Numeric :$heartbeat = 0,
                 :&on-session, :&on-message,
                 MetricsRegistry :$metrics --> Status) is export {
     web-socket($ctx, -> $session {
+        # 服务端 → 客户端请求通道（MCP elicitation 等）
+        $ctx.attrs<jsonrpc-outbound> = -> Str $json { $session.send($json); True };
         &on-session($session) if &on-session.defined;
 
         $session.messages.tap: -> $m {
             if $m ~~ Str {
-                &on-message($m) if &on-message.defined;
-                my $out = $rpc.handle-payload($m, $ctx);
-                $session.send(to-json($out, :!pretty)) if $out.defined;
+                # 每条消息独立处理：处理器内可能等待客户端响应（elicitation），
+                # 若同步阻塞会卡住入站 Supply，导致响应无法被接收。
+                start {
+                    &on-message($m) if &on-message.defined;
+                    my $out = $rpc.handle-payload($m, $ctx);
+                    $session.send(to-json($out, :!pretty)) if $out.defined;
+                }
             }
         };
     }, heartbeat => $heartbeat, origin-whitelist => @origin-whitelist,

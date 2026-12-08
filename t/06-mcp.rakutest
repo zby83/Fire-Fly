@@ -15,11 +15,24 @@ $mcp.tool('add', 'Add two integers',
     { type => 'object', properties => %(a => %(type => 'integer'), b => %(type => 'integer')) },
     -> %args { %args<a> + %args<b> });
 $mcp.tool('boom', 'Always fails', { type => 'object' }, -> %args { die 'tool exploded' });
+$mcp.tool('profile', 'Structured result', { type => 'object' },
+    -> %args { %( name => 'Ada', age => 36 ) },
+    output-schema => { type => 'object', properties => %(name => %(type => 'string')) });
 $mcp.resource('file:///readme', 'README', -> $uri { '# FireFly' },
     description => '项目说明', mime-type => 'text/markdown');
 $mcp.prompt('summarize', -> %args { "Summarize: {%args<text>}" },
     description => '摘要提示',
     arguments => [ %(name => 'text', description => 'Text', required => True), ]);
+$mcp.completion(-> %p {
+    my $name = %p<ref><type> // '';
+    my $value = %p<argument><name> // '';
+    if $name eq 'ref/prompt' && $value eq 'language' {
+        %( values => <perl python>, total => 5, hasMore => True )
+    }
+    else {
+        ()
+    }
+});
 $mcp.install($rpc);
 
 sub call(Str $json --> Any) { $rpc.handle-payload($json) }
@@ -30,6 +43,7 @@ subtest 'initialize' => {
     ok $r<result><capabilities><tools>:exists, '声明 tools 能力';
     ok $r<result><capabilities><resources>:exists, '声明 resources 能力';
     ok $r<result><capabilities><prompts>:exists, '声明 prompts 能力';
+    ok $r<result><capabilities><completions>:exists, '声明 completions 能力';
     is $r<result><serverInfo><name>, 'test-mcp', 'serverInfo.name';
     is $r<result><serverInfo><version>, '1.2.3', 'serverInfo.version';
 };
@@ -51,9 +65,35 @@ subtest 'ping' => {
 
 subtest 'tools/list' => {
     my $r = call(q|{"jsonrpc":"2.0","id":3,"method":"tools/list"}|);
-    is $r<result><tools>.elems, 2, '两个工具';
+    is $r<result><tools>.elems, 3, '三个工具';
     is $r<result><tools>[0]<name>, 'add', '保留注册顺序';
     is $r<result><tools>[0]<inputSchema><type>, 'object', 'inputSchema 透传';
+    nok $r<result><tools>[0]<outputSchema>:exists, '未声明 outputSchema 时不出现';
+    is $r<result><tools>[2]<outputSchema><type>, 'object', 'outputSchema 透传';
+};
+
+subtest 'tools/call 结构化结果' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"profile","arguments":{}}}|);
+    ok !$r<result><isError>, 'isError=false';
+    is $r<result><structuredContent><name>, 'Ada', 'structuredContent 与声明一致';
+    is $r<result><content>[0]<type>, 'text', '同时保留 text content';
+};
+
+subtest 'completion/complete 返回列表' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":13,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"summarize"},"argument":{"name":"language","value":"py"}}}|);
+    is-deeply $r<result><completion><values>.List, ('perl', 'python'), 'values 原样返回';
+    is $r<result><completion><total>, 5, 'Hash 形式字段透传';
+    ok $r<result><completion><hasMore>, 'hasMore 透传';
+};
+
+subtest 'completion/complete 返回空列表' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":14,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"summarize"},"argument":{"name":"other","value":""}}}|);
+    is $r<result><completion><values>.elems, 0, '空列表同样规范化';
+};
+
+subtest 'completion/complete 参数校验' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":15,"method":"completion/complete","params":{"argument":{"name":"x"}}}|);
+    is $r<error><code>, -32602, '缺少 ref 返回 -32602';
 };
 
 subtest 'tools/call 成功' => {
@@ -159,7 +199,7 @@ subtest 'POST 携带会话正常' => {
     $transport.post($ctx);
     is $ctx.status, 200, '200';
     my $r = from-json($ctx.body);
-    is $r<result><tools>.elems, 2, '工具列表';
+    is $r<result><tools>.elems, 3, '工具列表';
 };
 
 subtest 'POST Accept 不完整 → 406' => {
@@ -235,6 +275,66 @@ subtest 'install 挂载到 App' => {
     my $res = $app.handle($req, body => $init-req.encode);
     is $res.status, 200, '经 App 路由返回 200';
     ok $res.header('mcp-session-id').defined, 'App 层透出会话头';
+};
+
+# ---- MCP 2025-06-18：elicitation（服务端 → 客户端请求） ----
+
+subtest 'elicitation 往返' => {
+    my $rpc2 = JSONRPC.new;
+    my $mcp2 = MCP.new(name => 'elicit-mcp', version => '1');
+    $mcp2.tool('ask', 'Ask user', { type => 'object' },
+        -> %args, $ctx {
+            my $reply = await $mcp2.elicit(
+                $ctx, 'Your name?',
+                %( type => 'object', properties => %(name => %(type => 'string')) ));
+            %( action => $reply<action>, name => ($reply<content><name> // '') )
+        },
+        output-schema => { type => 'object' });
+    $mcp2.install($rpc2);
+
+    my $outbox = Channel.new;
+    my $ctx = Context.new;
+    $ctx.attrs<jsonrpc-outbound> = -> Str $json { $outbox.send($json); True };
+
+    my $done = start {
+        $rpc2.handle-payload(
+            q|{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"ask","arguments":{}}}|,
+            $ctx)
+    };
+
+    my $req = from-json($outbox.receive);
+    is $req<method>, 'elicitation/create', '发出 elicitation/create';
+    is $req<params><message>, 'Your name?', 'message 透传';
+    is $req<params><requestedSchema><type>, 'object', 'requestedSchema 透传';
+    is $req<id>, 'srv-1', '服务端请求 id';
+
+    ok $rpc2.handle-response(from-json(to-json(
+        %( jsonrpc => '2.0', id => $req<id>,
+           result => %( action => 'accept', content => %(name => 'Ada') ) ), :!pretty))),
+        '响应被路由到等待中的请求';
+
+    my $res = await $done;
+    is $res<result><structuredContent><name>, 'Ada', '工具拿到客户端回答';
+    ok !$res<result><isError>, 'isError=false';
+};
+
+subtest 'elicitation 超时' => {
+    my $rpc2 = JSONRPC.new;
+    my $mcp2 = MCP.new(name => 'elicit-timeout', version => '1');
+    $mcp2.tool('ask', 'Ask user', { type => 'object' },
+        -> %args, $ctx {
+            await $mcp2.elicit($ctx, 'Continue?', { type => 'object' }, timeout => 0.05);
+            'accepted'
+        });
+    $mcp2.install($rpc2);
+
+    my $ctx = Context.new;
+    $ctx.attrs<jsonrpc-outbound> = -> Str $json { True };
+    my $res = $rpc2.handle-payload(
+        q|{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"ask","arguments":{}}}|,
+        $ctx);
+    ok $res<result><isError>, '超时按工具错误返回';
+    like $res<result><content>[0]<text>, /timeout/, '错误信息包含 timeout';
 };
 
 done-testing;

@@ -1,6 +1,7 @@
 use Test;
 use lib 'lib';
 
+use JSON::Fast;
 use Cro::HTTP::Request;
 use FireFly::App;
 use FireFly::Context;
@@ -19,6 +20,17 @@ my $INIT = q|{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVe
 my $rpc = JSONRPC.new;
 my $mcp = MCP.new(name => 'conformance-mcp', version => '1.0.0');
 $mcp.tool('echo', 'Echo', { type => 'object' }, -> %args { 'ok' });
+$mcp.tool('info', 'Info', { type => 'object' },
+    -> %args { %( ok => True ) },
+    output-schema => { type => 'object', properties => %(ok => %(type => 'boolean')) });
+$mcp.tool('ask', 'Ask user', { type => 'object' },
+    -> %args, $ctx {
+        my $reply = await $mcp.elicit($ctx, 'Your name?',
+            %( type => 'object', properties => %(name => %(type => 'string')) ));
+        %( action => $reply<action>, name => ($reply<content><name> // '') )
+    },
+    output-schema => { type => 'object' });
+$mcp.completion(-> %p { ('alpha', 'beta') });
 $mcp.install($rpc);
 
 my $transport = MCPHTTPTransport.new(
@@ -186,6 +198,7 @@ subtest 'JSON 响应与通知' => {
 
     my $sid = $res.header('mcp-session-id');
     like $sid, /^ <[0..9a..f]> ** 32 $/, '会话 id 为 32 位十六进制';
+    ok $res.body.result<result><capabilities><completions>:exists, '2025-06-18 声明 completions 能力';
 
     my $note = http('POST',
         %(accept => $BOTH, 'content-type' => 'application/json', 'mcp-session-id' => $sid),
@@ -275,6 +288,62 @@ subtest 'SSE 历史事件数量上限' => {
     is @frames.elems, 2, '只保留最近两条历史事件';
     like @frames[0], /^'id: 2'/, '保留第二条';
     like @frames[1], /^'id: 3'/, '保留第三条';
+};
+
+subtest 'completion/complete（2025-06-18）' => {
+    my $sid = init-session();
+    my $res = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json', 'mcp-session-id' => $sid),
+        :body(q|{"jsonrpc":"2.0","id":30,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"summarize"},"argument":{"name":"language","value":"p"}}}|));
+    is $res.status, 200, '200';
+    is-deeply $res.body.result<result><completion><values>.List, ('alpha', 'beta'), 'values 返回';
+};
+
+subtest 'outputSchema 与 structuredContent' => {
+    my $sid = init-session();
+    my $list = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json', 'mcp-session-id' => $sid),
+        :body(q|{"jsonrpc":"2.0","id":31,"method":"tools/list"}|));
+    is $list.body.result<result><tools>[1]<outputSchema><type>, 'object', 'tools/list 暴露 outputSchema';
+
+    my $call = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json', 'mcp-session-id' => $sid),
+        :body(q|{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"info","arguments":{}}}|));
+    is $call.body.result<result><structuredContent><ok>, True, 'tools/call 返回 structuredContent';
+};
+
+subtest 'elicitation 经 GET SSE 下发、POST 回收响应' => {
+    my $sid = init-session();
+
+    # 先打开推送流，再发起会阻塞等待客户端响应的工具调用
+    my $gctx = mk-ctx('GET', %(accept => 'text/event-stream', 'mcp-session-id' => $sid));
+    is $transport.get($gctx), Continue, '推送流就绪';
+    my $frames = Channel.new;
+    $gctx.body.tap: -> $v { $frames.send($v ~~ Blob ?? $v.decode !! $v.Str) };
+
+    my $call = start {
+        http('POST',
+            %(accept => $BOTH, 'content-type' => 'application/json', 'mcp-session-id' => $sid),
+            :body(q|{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"ask","arguments":{}}}|))
+    };
+
+    my @frames = recv-n($frames, 1);
+    is @frames.elems, 1, '收到一条服务端消息';
+    my $data = (@frames[0] ~~ /'data: ' (.+)/) ?? ~$0 !! '';
+    my $req = from-json($data.trim);
+    is $req<method>, 'elicitation/create', '方法为 elicitation/create';
+    is $req<params><message>, 'Your name?', 'message 透传';
+    ok $req<id>.defined, '请求带 id';
+
+    my $reply = http('POST',
+        %(accept => $BOTH, 'content-type' => 'application/json', 'mcp-session-id' => $sid),
+        :body(to-json(%( jsonrpc => '2.0', id => $req<id>,
+                          result => %( action => 'accept', content => %( name => 'Ada' ) ) ), :!pretty)));
+    is $reply.status, 202, '响应 POST 返回 202';
+
+    my $res = await $call;
+    is $res.status, 200, '工具调用返回';
+    is $res.body.result<result><structuredContent><name>, 'Ada', '工具拿到客户端回答';
 };
 
 done-testing;

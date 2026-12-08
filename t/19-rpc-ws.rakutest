@@ -24,6 +24,13 @@ my $mcp = MCP.new(:name('firefly-test'), :version('9.9.9'));
 $mcp.tool('echo', '回显文本', { type => 'object' }, -> $args {
     'echo: ' ~ ($args<text> // '');
 });
+$mcp.tool('ask', '询问用户', { type => 'object' },
+    -> $args, $ctx {
+        my $reply = await $mcp.elicit($ctx, '你的名字？',
+            %( type => 'object', properties => %(name => %(type => 'string')) ));
+        %( action => $reply<action>, name => ($reply<content><name> // '') )
+    },
+    output-schema => { type => 'object' });
 $mcp.install($rpc);
 
 my $new-sessions = Channel.new;
@@ -135,7 +142,7 @@ subtest 'MCP initialize' => {
 subtest 'tools/list 与 tools/call' => {
     $mcp-conn.send(to-json({ jsonrpc => '2.0', id => 11, method => 'tools/list' }, :!pretty));
     my $list = recv-json($mcp-in);
-    is $list<result><tools>.elems, 1, '一个工具';
+    is $list<result><tools>.elems, 2, '两个工具';
     is $list<result><tools>[0]<name>, 'echo', '工具名';
 
     $mcp-conn.send(to-json({
@@ -145,6 +152,27 @@ subtest 'tools/list 与 tools/call' => {
     my $call = recv-json($mcp-in);
     is $call<result><content>[0]<text>, 'echo: hi', '工具结果';
     ok $call<result><isError> == False, 'isError 为 false';
+};
+
+subtest 'elicitation 往返' => {
+    $mcp-conn.send(to-json({
+        jsonrpc => '2.0', id => 20, method => 'tools/call',
+        params => { name => 'ask', arguments => {} },
+    }, :!pretty));
+
+    my $req = recv-json($mcp-in);
+    is $req<method>, 'elicitation/create', '服务端请求经 WS 下发';
+    is $req<params><message>, '你的名字？', 'message 透传';
+    ok $req<id>.defined, '请求带 id';
+
+    $mcp-conn.send(to-json({
+        jsonrpc => '2.0', id => $req<id>,
+        result => { action => 'accept', content => { name => 'Ada' } },
+    }, :!pretty));
+
+    my $res = recv-json($mcp-in);
+    is $res<id>, 20, '工具调用响应';
+    is $res<result><structuredContent><name>, 'Ada', '工具拿到客户端回答';
 };
 
 subtest '服务端推送' => {

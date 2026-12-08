@@ -217,13 +217,42 @@ $mcp.prompt('summarize', -> %args { "请总结：{%args<text>}" },
     description => '摘要提示',
     arguments => [ %(name => 'text', description => '待总结文本', required => True), ]);
 
+# 结构化输出：tools/list 带出 outputSchema，tools/call 附带 structuredContent
+$mcp.tool('profile', 'Return a profile',
+    %( type => 'object' ),
+    -> %args { %( name => 'Ada', age => 36 ) },
+    output-schema => %( type => 'object', properties => %( name => %(type => 'string') ) ));
+
+# 参数补全（2025-06-18）
+$mcp.completion(-> %params { ('alpha', 'beta') });
+
 $mcp.install($rpc);
 ```
 
 内置 `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call` /
-`resources/list` / `resources/read` / `prompts/list` / `prompts/get`；
+`resources/list` / `resources/read` / `prompts/list` / `prompts/get` / `completion/complete`；
 协议版本协商（2025-06-18 / 2025-03-26 / 2024-11-05），工具执行异常以 `isError: true` 返回。
-注册了资源或提示词时，`initialize` 会相应声明 `resources` / `prompts` 能力。
+注册了资源或提示词时，`initialize` 会相应声明 `resources` / `prompts` 能力；
+协商版本为 `2025-06-18` 且注册了补全处理器时声明 `completions`。
+
+补全处理器接收完整的 `completion/complete` 参数，可返回值列表，或返回
+`%(values => [...], total => N, hasMore => Bool)`（也可直接返回 `%(completion => ...)`）。
+
+工具处理器声明第二个参数 `$ctx` 后可向客户端发起 elicitation：
+
+```raku
+$mcp.tool('ask-name', 'Ask the user for a name', %( type => 'object' ),
+    -> %args, $ctx {
+        my $reply = await $mcp.elicit($ctx, 'Your name?',
+            %( type => 'object', properties => %( name => %(type => 'string') ) ));
+        %( name => ($reply<content><name> // '') )
+    },
+    output-schema => %( type => 'object' ));
+```
+
+- 返回 Promise，结果含 `action`（`accept` / `decline` / `cancel`）与 `content`。
+- HTTP 传输经 `GET /mcp` 的 SSE 流下发 `elicitation/create`，客户端以新的 `POST /mcp`（返回 `202`）回执；WS 传输直接以文本帧往返。
+- `MCP.new(elicit-timeout => 60)` 设置默认超时（秒），`elicit(..., timeout => N)` 可覆盖；超时以 `isError: true` 结束工具调用。
 
 Streamable HTTP 传输：
 

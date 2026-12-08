@@ -13,6 +13,8 @@ use FireFly::WebSocket;
 class MCP is export {
     has Str $.name = 'firefly';
     has Str $.version = '0.1.0';
+    # 服务端 → 客户端请求（elicitation）的默认超时（秒）
+    has Numeric $.elicit-timeout = 60;
 
     has @!tools;
     has %!tool-handlers;
@@ -20,17 +22,23 @@ class MCP is export {
     has %!resource-handlers;
     has @!prompts;
     has %!prompt-handlers;
+    # completion/complete 处理器与已安装的 JSON-RPC 注册表（用于 elicitation 出站请求）
+    has $!completion;
+    has $!rpc;
 
     my @SUPPORTED = <2025-06-18 2025-03-26 2024-11-05>;
 
-    method tool(Str:D $name, Str:D $description, %input-schema, &handler --> Nil) {
+    method tool(Str:D $name, Str:D $description, %input-schema, &handler,
+                Hash :$output-schema --> Nil) {
         die "duplicate MCP tool '$name'" if %!tool-handlers{$name}:exists;
         %!tool-handlers{$name} = &handler;
-        @!tools.push: %(
+        my %t = (
             name        => $name,
             description => $description,
             inputSchema => %input-schema,
         );
+        %t<outputSchema> = $output-schema if $output-schema.defined;
+        @!tools.push: %t;
     }
 
     # 注册静态资源；handler 接收 uri，返回文本（或可 JSON 化的数据）
@@ -55,15 +63,31 @@ class MCP is export {
 
     method install(JSONRPC $rpc --> Nil) {
         my $self = self;
+        $!rpc = $rpc;
         $rpc.register('initialize', -> $params, $ctx { $self!initialize($params) });
         $rpc.register('notifications/initialized', -> $params, $ctx { Nil });
         $rpc.register('ping', -> $params, $ctx { %() });
         $rpc.register('tools/list', -> $params, $ctx { %( tools => @!tools.Array ) });
-        $rpc.register('tools/call', -> $params, $ctx { $self!tools-call($params) });
+        $rpc.register('tools/call', -> $params, $ctx { $self!tools-call($params, $ctx) });
         $rpc.register('resources/list', -> $params, $ctx { %( resources => @!resources.Array ) });
         $rpc.register('resources/read', -> $params, $ctx { $self!resources-read($params) });
         $rpc.register('prompts/list', -> $params, $ctx { %( prompts => @!prompts.Array ) });
         $rpc.register('prompts/get', -> $params, $ctx { $self!prompts-get($params) });
+        $rpc.register('completion/complete', -> $params, $ctx { $self!completion-complete($params) });
+    }
+
+    # 注册补全处理器：接收 completion/complete 的完整 params，可返回
+    #   值列表；或 %(values => [...], total => ..., hasMore => ...)；或 %(completion => ...)
+    method completion(&handler --> Nil) { $!completion = &handler }
+
+    # 向客户端发起 elicitation/create 并等待其响应（result 为 action / content）。
+    # 工具处理器须声明第二个参数 $ctx 才能拿到当前请求上下文。
+    method elicit($ctx, Str:D $message, %requested-schema, Numeric :$timeout --> Promise) {
+        die 'elicit requires a request context' without $ctx;
+        die 'elicit requires MCP.install() to be called first' without $!rpc;
+        $!rpc.request-client($ctx, 'elicitation/create',
+            %( message => $message, requestedSchema => %requested-schema ),
+            timeout => ($timeout // $!elicit-timeout));
     }
 
     method !initialize($params) {
@@ -74,6 +98,8 @@ class MCP is export {
         my %caps = tools => %();
         %caps<resources> = %() if @!resources.elems;
         %caps<prompts> = %() if @!prompts.elems;
+        # completions 自 2025-06-18 引入，低版本不应声明
+        %caps<completions> = %() if $!completion.defined && $version eq '2025-06-18';
         %(
             protocolVersion => $version,
             capabilities    => %caps,
@@ -81,7 +107,7 @@ class MCP is export {
         )
     }
 
-    method !tools-call($params) {
+    method !tools-call($params, $ctx) {
         my %p = ($params ~~ Hash) ?? $params !! %();
         my $name = (%p<name> ~~ Str) ?? %p<name> !! '';
         die JSONRPCError.new(:code(-32602), :message('Invalid params'),
@@ -93,11 +119,13 @@ class MCP is export {
                              :data("unknown tool '$name'"))
             unless $handler.defined;
 
+        my %meta = @!tools.first({ $_<name> eq $name }) // %();
         my $args = %p<arguments> // %();
         my $result;
         my $is-error = False;
         try {
-            $result = $handler($args);
+            # 处理器声明第二个参数时可拿到请求上下文（用于 elicitation 等出站请求）
+            $result = $handler.count >= 2 ?? $handler($args, $ctx) !! $handler($args);
             CATCH {
                 default {
                     $is-error = True;
@@ -107,11 +135,44 @@ class MCP is export {
         }
 
         my $text = ($result ~~ Str) ?? $result !! to-json($result, :!pretty);
-        %(
+        my %out = (
             # 注意：数组构造器会把 Hash 展开成 Pair，尾逗号用于保留单个 Hash 元素
             content => [ %(type => 'text', text => $text), ],
             isError => $is-error,
-        )
+        );
+        # 声明 outputSchema 的工具在成功时返回结构化结果
+        %out<structuredContent> = $result
+            if !$is-error && (%meta<outputSchema>:exists)
+                && ($result ~~ Associative || $result ~~ Positional);
+        %out
+    }
+
+    method !completion-complete($params) {
+        my %p = ($params ~~ Hash) ?? $params !! %();
+        die JSONRPCError.new(:code(-32601), :message('Method not found'),
+                             :data('completion handler is not registered'))
+            unless $!completion.defined;
+
+        my $ref = %p<ref>;
+        die JSONRPCError.new(:code(-32602), :message('Invalid params'),
+                             :data('ref is required'))
+            unless $ref ~~ Hash;
+        my $arg = %p<argument>;
+        die JSONRPCError.new(:code(-32602), :message('Invalid params'),
+                             :data('argument.name is required'))
+            unless ($arg ~~ Hash) && ($arg<name> ~~ Str) && $arg<name>.chars;
+
+        my $completion = $!completion(%p);
+        if $completion ~~ Positional {
+            %( completion => %( values => $completion.Array ) )
+        }
+        elsif $completion ~~ Hash {
+            $completion<completion>:exists ?? $completion !! %( completion => $completion )
+        }
+        else {
+            die JSONRPCError.new(:code(-32603), :message('Internal error'),
+                                 :data('completion handler must return a list or hash'))
+        }
     }
 
     method !resources-read($params) {
@@ -284,6 +345,12 @@ class MCPHTTPTransport is export {
                 unless $!lock.protect: { %.sessions{$sid}:exists };
         }
 
+        # 本次请求内允许工具处理器发起服务端 → 客户端请求（elicitation），
+        # 经该会话的 GET SSE 流下发，客户端响应通过新的 POST 回来。
+        $ctx.attrs<jsonrpc-outbound> = -> Str $json {
+            self.send($sid, $json)
+        } if $sid.defined && $sid.chars;
+
         my $out = $!rpc.handle-payload($ctx.body-text, $ctx);
         return $ctx.text('', :status(202)) unless $out.defined;
         $ctx.json($out)
@@ -405,7 +472,7 @@ class MCPHTTPTransport is export {
     }
 
     method !is-initialize($msg --> Bool) {
-        my sub one($m) { $m ~~ Hash && (($m<method> // '') ~~ Str) && $m<method> eq 'initialize' }
+        my sub one($m) { $m ~~ Hash && (($m<method> // '') ~~ Str) && (($m<method> // '') eq 'initialize') }
         $msg ~~ Positional ?? $msg.grep({ one($_) }).elems > 0 !! one($msg)
     }
 
