@@ -1,6 +1,6 @@
 {
   "name": "FireFly",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "authors": ["Rakuish"],
   "auth": "zef:skyter10086",
   "license": "Artistic-2.0",
@@ -30,6 +30,7 @@
     "FireFly::Middleware::Compression": "lib/FireFly/Middleware/Compression.rakumod",
     "FireFly::Static": "lib/FireFly/Static.rakumod",
     "FireFly::Session": "lib/FireFly/Session.rakumod",
+    "FireFly::Session::Redis": "lib/FireFly/Session/Redis.rakumod",
     "FireFly::KeepAlive": "lib/FireFly/KeepAlive.rakumod",
     "FireFly::CLI": "lib/FireFly/CLI.rakumod",
     "FireFly::CLI::Generate": "lib/FireFly/CLI/Generate.rakumod",

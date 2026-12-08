@@ -1,0 +1,137 @@
+use Test;
+use lib 'lib';
+
+use FireFly::App;
+use FireFly::Session;
+use FireFly::Session::Redis;
+
+use Cro::HTTP::Request;
+
+# Redis 会话存储：会话读写、过期、前缀隔离以及会话中间件跨存储实例共享。
+# 需要可用的 Redis（默认 127.0.0.1:6379，可用 REDIS_HOST / REDIS_PORT 覆盖）；
+# 不可用时整组跳过，不影响全量测试。
+
+my Str $host = %*ENV<REDIS_HOST> // '127.0.0.1';
+my Int $port = (%*ENV<REDIS_PORT> // '6379').Int;
+
+my Bool $available = False;
+try {
+    my $probe = IO::Socket::INET.new(host => $host, port => $port);
+    $probe.close;
+    $available = True;
+}
+
+unless $available {
+    plan :skip-all("Redis 不可用（{$host}:{$port}），跳过 SessionRedis 测试");
+    exit;
+}
+
+# 每次运行用独立前缀，避免与真实会话或其他测试串扰
+my Str $pfx = 'fftest:sess:' ~ (1 .. 8).map({ '0123456789abcdef'.comb.pick }).join ~ ':';
+
+sub store(Numeric :$ttl = 60 --> SessionRedis) {
+    SessionRedis.new(host => $host, port => $port, prefix => $pfx, :$ttl);
+}
+
+sub do-req($app, Str $method, Str $target, %headers = {}) {
+    my $req = Cro::HTTP::Request.new(
+        method => $method, target => $target, http-version => '1.1'
+    );
+    $req.append-header($_, %headers{$_}) for %headers.keys;
+    $app.handle($req)
+}
+
+sub sid($res --> Str) {
+    my $sc = $res.header('set-cookie');
+    return '' without $sc;
+    ($sc ~~ /'firefly.sid=' (<[0..9a..f]>+) /) ?? ~$0 !! ''
+}
+
+subtest '实现 SessionStorage 角色' => {
+    ok store() ~~ SessionStorage, 'SessionRedis 实现 SessionStorage';
+};
+
+subtest '基本读写与删除' => {
+    my $s = store();
+    my $id = $s.create;
+    is $id.chars, 32, 'id 长度 32';
+
+    ok $s.has($id), '新建会话存在';
+    is-deeply $s.load($id), %(), '新建会话为空 Hash';
+
+    $s.save($id, %(user => 'alice', n => 3));
+    ok $s.has($id), '保存后存在';
+    is-deeply $s.load($id), %(user => 'alice', n => 3), '读回一致（含数字）';
+    is-deeply $s.load('not-a-real-id'), %(), '未知会话返回空 Hash';
+
+    $s.drop($id);
+    nok $s.has($id), '删除后不可见';
+    $s.close;
+};
+
+subtest 'ttl 过期' => {
+    my $s = store(ttl => 1);
+    my $id = $s.create;
+    ok $s.has($id), '刚创建有效';
+    sleep 1.3;
+    nok $s.has($id), '超过 ttl 后失效';
+    is-deeply $s.load($id), %(), '过期会话读回空 Hash';
+    $s.close;
+};
+
+subtest '写回续期' => {
+    my $s = store(ttl => 2);
+    my $id = $s.create;
+    sleep 1.2;
+    $s.save($id, %(user => 'bob'));
+    sleep 1.2;
+    ok $s.has($id), '写回后重新计时';
+    is $s.load($id)<user>, 'bob', '状态仍在';
+    $s.close;
+};
+
+subtest '前缀隔离' => {
+    my $a = SessionRedis.new(host => $host, port => $port, prefix => $pfx ~ 'A:', ttl => 60);
+    my $b = SessionRedis.new(host => $host, port => $port, prefix => $pfx ~ 'B:', ttl => 60);
+    $a.save('same-id', %(who => 'a'));
+    is $a.load('same-id')<who>, 'a', 'A 前缀读到自己的数据';
+    nok $b.has('same-id'), '同名 id 在 B 前缀不可见';
+    is-deeply $b.load('same-id'), %(), 'B 前缀读回空 Hash';
+    $a.close;
+    $b.close;
+};
+
+subtest '会话中间件跨存储实例共享' => {
+    my $s1 = store();
+    my $s2 = store();   # 模拟另一台实例，同一 Redis 后端
+
+    my $app1 = App.new;
+    $app1.intercept('Setup', session-middleware($s1));
+    $app1.add('POST', '/login', -> $ctx { $ctx.attrs<session><user> = 'alice'; $ctx.text('ok') });
+    $app1.add('GET',  '/me',    -> $ctx { $ctx.text($ctx.attrs<session><user> // 'anonymous') });
+    $app1.compile;
+
+    my $app2 = App.new;
+    $app2.intercept('Setup', session-middleware($s2));
+    $app2.add('GET',  '/me',    -> $ctx { $ctx.text($ctx.attrs<session><user> // 'anonymous') });
+    $app2.compile;
+
+    my $r1 = do-req($app2, 'GET', '/me');
+    is $r1.body.result, 'anonymous', '实例 2 首次访问无用户';
+    my $id = sid($r1);
+    is $id.chars, 32, '实例 2 下发 Cookie';
+
+    my %cookie = %('cookie' => "firefly.sid=$id");
+    my $r2 = do-req($app1, 'POST', '/login', %cookie);
+    is $r2.status, 200, '实例 1 登录成功';
+    is sid($r2), '', '已有会话不重复下发 Cookie';
+
+    my $r3 = do-req($app2, 'GET', '/me', %cookie);
+    is $r3.body.result, 'alice', '实例 2 读到实例 1 写入的会话';
+
+    $s1.drop($id);
+    $s1.close;
+    $s2.close;
+};
+
+done-testing;

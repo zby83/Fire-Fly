@@ -628,6 +628,31 @@ $app.add('GET', '/me', -> $ctx {
 - `SessionStore`：`create` / `has` / `get`（读取即续期）/ `drop` / `elems`；超过 `max-sessions` 时淘汰最早过期的会话。
 - 多进程部署时传入实现了 `SessionStorage` 的共享存储（如 Redis）：`load` 返回会话副本，`save` 在请求结束写回，跨实例共享状态。
 
+#### Redis 会话存储（FireFly::Session::Redis）
+
+`SessionRedis does SessionStorage`，把会话以 JSON 存放在 Redis，多实例共享同一后端，无需第三方模块（复用核心 `IO::Socket::INET` 手写 RESP）：
+
+```raku
+use FireFly::Session;
+use FireFly::Session::Redis;
+
+my $store = SessionRedis.new(
+    host     => '127.0.0.1',
+    port     => 6379,
+    password => %*ENV<REDIS_PASSWORD>,  # 未设置则不 AUTH
+    database => 0,
+    prefix   => 'firefly:sid:',
+    ttl      => 3600,
+);
+
+$app.intercept('Setup', session-middleware($store));
+```
+
+- 键名为 `<prefix><id>`，写入用 `SET ... EX ttl`；读取不续期，请求结束写回时续期（与 `SessionStore` 语义一致）。
+- 会话值必须可序列化为 JSON（字符串、数字、数组、Hash 等）。
+- 连接失败时丢弃旧连接并重试一次，仍失败则抛错：会话宁可报错也不静默丢失状态（与总线后端“尽力投递”的取舍不同）。
+- `t/31-session-redis` 在检测到 Redis（默认 `127.0.0.1:6379`，可用 `REDIS_HOST` / `REDIS_PORT` 覆盖）时运行，否则整组跳过。
+
 ### 多实例扩展（FireFly::Bus）
 
 进程内状态（WebSocket 房间表、会话）默认只属于当前实例。`FireFly::Bus` 提供跨进程发布订阅的总线抽象，`WebSocketHub` 与会话存储都可在其上组合出多实例部署：
@@ -916,6 +941,7 @@ raku -Ilib t\27-ws-hub.rakutest
 raku -Ilib t\28-graphql.rakutest
 raku -Ilib t\29-cluster.rakutest
 raku -Ilib t\30-bus-redis.rakutest   # 需可用的 Redis，否则自动跳过
+raku -Ilib t\31-session-redis.rakutest   # 需可用的 Redis，否则自动跳过
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：
@@ -931,7 +957,7 @@ CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-late
 - 无原生 gRPC / Protobuf 支持；gRPC-Web 仅按原始字节透传（消息压缩仅支持 gzip，不解析 protobuf 内容）。GraphQL 经 `FireFly::GraphQL` 适配，不支持 subscription（长连接推送请用 SSE / WebSocket）。
 - 路由器仅段匹配 + 约束白名单，不支持运行时正则。
 - WebSocket 房间/广播由可选模块 `FireFly::WebSocket::Hub` 提供；单进程默认内存实现，多实例可通过 `FireFly::Bus::Redis`（Redis Pub/Sub）跨进程传播。
-- 会话存储在进程内存中，多进程/重启不共享；需要分布式会话请替换存储实现。
+- 默认会话存储在进程内存中，多进程/重启不共享；分布式会话请使用 `FireFly::Session::Redis` 或其他 `SessionStorage` 实现。
 - Keep-Alive 为应用层空闲计时（按连接结束响应流），不修改 TCP socket 选项。
 - 整体请求超时为可选的每请求工作线程实现（同步管道无法抢占），默认关闭；超时后处理器可能仍在后台执行。
 - 单进程内未做多核调度，吞吐受 MoarVM/Cro 单实例限制。

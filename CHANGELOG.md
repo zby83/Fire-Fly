@@ -2,6 +2,19 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.10.0 — Redis 会话存储
+
+### 新增
+
+- `FireFly::Session::Redis`：`SessionRedis does SessionStorage`，把会话以 JSON 存放在 Redis，多实例共享同一后端。复用核心 `IO::Socket::INET` 手写 RESP，无第三方依赖。
+  - 键名为 `<prefix><id>`，写入用 `SET ... EX ttl`；读取不续期，请求结束写回时续期（与 `SessionStore` 语义一致）。
+  - 支持 `password` / `database` / `prefix` / `ttl` 配置；连接失败时丢弃旧连接并重试一次，仍失败则抛错，不静默丢失会话状态。
+- `t/31-session-redis`：覆盖读写删除、ttl 过期、写回续期、前缀隔离，以及会话中间件跨存储实例共享；无 Redis 时整组跳过。
+
+### 兼容性
+
+- 纯新增模块：默认 `SessionStore` 行为不变，`session-middleware` 签名不变。
+
 ## v1.9.0 — gRPC-Web 响应压缩阈值
 
 ### 新增

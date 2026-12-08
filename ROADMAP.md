@@ -81,6 +81,7 @@
 | v1.8.0 | 已完成：gRPC-Web 压缩与 deadline（2026-12-09） | `grpc-timeout` 传播（ctx attrs、超时 4、流式截断）、`grpc-encoding` gzip 请求解压与响应协商、`gzip-decompress` 助手；`t/26` 扩展至 26 个子测试 |
 | v1.8.1 | 已完成：解压改用系统 zlib（2026-12-09） | Linux 直接绑定系统 zlib `inflate`（复用 `z_stream` 结构），系统不可用时回退 `gzip -dc`；请求 + 响应 gzip 吞吐回升至 ~210 req/s（外部进程方案 27.7 req/s）；`t/12`、`t/26` 通过 |
 | v1.9.0 | 已完成：gRPC-Web 响应压缩阈值（2026-12-09） | `GRPCWeb.new(:gzip-min-size(N))` 按消息大小跳过 gzip（一元与流式逐帧）；默认 0 保持原行为；`t/26` 扩展至 28 个子测试 |
+| v1.10.0 | 已完成：Redis 会话存储（2026-12-09） | `FireFly::Session::Redis`（`SessionRedis does SessionStorage`）：会话 JSON 存于 Redis、`SET ... EX ttl`、重连重试；`t/31`（无 Redis 自动跳过） |
 
 ## 四、需要拍板的决策
 
