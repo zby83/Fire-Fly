@@ -11,11 +11,44 @@ sub MAIN(
     Str :$host = '127.0.0.1',
     Int :$port = 3000,
     Bool :$log = True,          # 是否启用访问日志（应用需支持 intercept）
+    Numeric :$drain-timeout = 10,   # 收到停止信号后等待在途请求排空的上限（秒）
 ) {
     my $app = load-app($module);
 
+    # 在途请求计数：用于优雅停机时判断是否已排空
+    my Int $inflight = 0;
+    my Bool $idle-kept = False;
+    my $idle = Promise.new;
+
+    my sub request-done(--> Nil) {
+        $inflight--;
+        if $inflight <= 0 && !$idle-kept {
+            $idle-kept = True;
+            $idle.keep;
+        }
+    }
+
     if $log && $app.can('intercept') {
         $app.intercept('Monitoring', access-log());
+    }
+
+    # 只有支持 intercept 的应用才能统计在途请求
+    if $app.can('intercept') {
+        $app.intercept('Monitoring', sub ($ctx, &next) {
+            $inflight++;
+            my $st;
+            try {
+                $st = &next($ctx);
+                CATCH {
+                    default {
+                        request-done();
+                        .rethrow;
+                    }
+                }
+            }
+            request-done();
+            $st
+        });
     }
 
     my $application = $app.can('as-transform') ?? $app.as-transform !! $app;
@@ -24,9 +57,26 @@ sub MAIN(
     $server.start;
     say "listening on http://$host:$port";
 
+    # 优雅停机：先停止接收新连接，再等待在途请求完成，超时后退出
+    my sub shutdown(--> Nil) {
+        my $t0 = now;
+        say "shutting down, draining up to {$drain-timeout}s";
+        $server.stop;
+        if $inflight > 0 {
+            await Promise.anyof($idle, Promise.in($drain-timeout));
+        }
+        my $spent = ((now - $t0) * 10).round / 10;
+        if $inflight <= 0 {
+            say "stopped in {$spent}s";
+        }
+        else {
+            say "drain timeout reached after {$drain-timeout}s, {$inflight} request(s) still in flight";
+        }
+    }
+
     react {
-        whenever signal(SIGINT)  { $server.stop; done }
-        whenever signal(SIGTERM) { $server.stop; done }
+        whenever signal(SIGINT)  { shutdown(); done }
+        whenever signal(SIGTERM) { shutdown(); done }
     }
 }
 

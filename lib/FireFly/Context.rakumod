@@ -27,6 +27,24 @@ class Context is export {
         %!headers{$name.lc} = $value;
     }
 
+    # 删除响应头（例如压缩后作废的 content-length）
+    method remove-header(Str:D $name --> Nil) {
+        %!headers{$name.lc}:delete;
+    }
+
+    # 追加响应头；已有同名头时按逗号合并并去重（用于 Vary 等列表头）
+    method append-header(Str:D $name, Str:D $value --> Nil) {
+        my $k = $name.lc;
+        unless %!headers{$k}:exists {
+            %!headers{$k} = $value;
+            return;
+        }
+        my $cur = %!headers{$k};
+        return if $value.chars == 0;
+        return if $cur.split(',').map(*.trim).first({ $_.lc eq $value.lc });
+        %!headers{$k} = "$cur, $value";
+    }
+
     method headers(--> Hash) { %!headers }
 
     # 读取请求头；无底层请求或头不存在时返回 ''

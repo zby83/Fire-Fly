@@ -1,0 +1,86 @@
+use Test;
+use lib 'lib';
+use Cro::HTTP::Request;
+use FireFly::App;
+use FireFly::Middleware::CORS;
+
+sub mk-app(:@origins, :$credentials = False) {
+    my $app = App.new;
+    $app.add('GET',  '/data', -> $ctx { $ctx.text('ok') });
+    $app.add('POST', '/data', -> $ctx { $ctx.text('created', :status(201)) });
+    $app.intercept('Setup', cors(:@origins, :$credentials));
+    $app.compile;
+    $app
+}
+
+sub do-req($app, Str $method, Str $target, %headers = {}) {
+    my $req = Cro::HTTP::Request.new(
+        method => $method, target => $target, http-version => '1.1'
+    );
+    $req.append-header($_, %headers{$_}.Str) for %headers.keys;
+    $app.handle($req)
+}
+
+subtest '白名单来源回显 + Vary' => {
+    my $app = mk-app(origins => ['https://a.test']);
+    my $res = do-req($app, 'GET', '/data', %(origin => 'https://a.test'));
+    is $res.status, 200, '200';
+    is $res.header('access-control-allow-origin'), 'https://a.test', '回显 Origin';
+    is $res.header('vary'), 'Origin', 'Vary: Origin';
+    is $res.header('access-control-allow-credentials'), Nil, '默认不带凭证';
+};
+
+subtest '非白名单来源不加 CORS 头' => {
+    my $app = mk-app(origins => ['https://a.test']);
+    my $res = do-req($app, 'GET', '/data', %(origin => 'https://b.test'));
+    is $res.status, 200, '200';
+    nok $res.header('access-control-allow-origin'), '无 allow-origin';
+    nok $res.header('vary'), '无 Vary';
+};
+
+subtest '通配来源 → * 且不需要 Vary' => {
+    my $app = mk-app(origins => ['*']);
+    my $res = do-req($app, 'GET', '/data', %(origin => 'https://whatever.test'));
+    is $res.header('access-control-allow-origin'), '*', '*';
+    nok $res.header('vary'), '无 Vary';
+};
+
+subtest '通配 + 凭证 → 回显具体 Origin' => {
+    my $app = mk-app(origins => ['*'], credentials => True);
+    my $res = do-req($app, 'GET', '/data', %(origin => 'https://whatever.test'));
+    is $res.header('access-control-allow-origin'), 'https://whatever.test', '回显';
+    is $res.header('access-control-allow-credentials'), 'true', '凭证头';
+    is $res.header('vary'), 'Origin', 'Vary: Origin';
+};
+
+subtest '预检请求 → 204' => {
+    my $app = mk-app(origins => ['https://a.test']);
+    my $res = do-req($app, 'OPTIONS', '/data', %(
+        origin                        => 'https://a.test',
+        'access-control-request-method'  => 'POST',
+        'access-control-request-headers' => 'content-type, x-token',
+    ));
+    is $res.status, 204, '204';
+    is $res.header('access-control-allow-origin'), 'https://a.test', 'allow-origin';
+    like $res.header('access-control-allow-methods'), /'POST'/, 'allow-methods 含 POST';
+    is $res.header('access-control-allow-headers'), 'content-type, x-token', '回显请求头';
+    is $res.header('access-control-max-age'), '86400', 'max-age';
+};
+
+subtest '预检来源被拒 → 403' => {
+    my $app = mk-app(origins => ['https://a.test']);
+    my $res = do-req($app, 'OPTIONS', '/data', %(
+        origin                       => 'https://b.test',
+        'access-control-request-method' => 'POST',
+    ));
+    is $res.status, 403, '403';
+};
+
+subtest '普通 OPTIONS 不受影响' => {
+    my $app = mk-app(origins => ['*']);
+    my $res = do-req($app, 'OPTIONS', '/data');
+    is $res.status, 204, '204';
+    like $res.header('allow'), /'GET'/, 'Allow 来自路由';
+};
+
+done-testing;

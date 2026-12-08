@@ -1,6 +1,6 @@
 # FireFly
 
-基于 Cro::HTTP 的小型 FireFly 框架：段匹配路由 + 洋葱中间件 + JSON-RPC 2.0 / MCP / SSE / WebSocket。
+基于 Cro::HTTP 的小型 FireFly 框架：段匹配路由 + 洋葱中间件 + JSON-RPC 2.0 / MCP / SSE / WebSocket，内置静态文件、CORS 与 gzip 压缩。
 
 ## 快速开始
 
@@ -51,7 +51,7 @@ $server.start;
 react { whenever signal(SIGINT) { $server.stop; done } }
 ```
 
-要求：Rakudo（MoarVM）+ Cro::HTTP + Cro::WebSocket + JSON::Fast。
+要求：Rakudo（MoarVM）+ Cro::HTTP + Cro::WebSocket + JSON::Fast + Compress::Zlib::Raw。
 
 ## 核心 API
 
@@ -234,6 +234,50 @@ $app.intercept('Monitoring', access-log(sink => -> Str $l { say $l }));
 
 每条请求一行：`GET /users/42 -> 200 0.8ms`；异常请求记录 500 后继续抛出，由 `App` 转为 `application/problem+json`。
 
+### 静态文件（FireFly::Static）
+
+```raku
+use FireFly::Static;
+
+$app.add('GET', '/assets/{*path}', static-files(root => 'public'));
+```
+
+- 仅处理 `GET` / `HEAD`，其余方法返回 `405` + `Allow: GET, HEAD`。
+- 防目录穿越：拒绝 `..`、绝对路径与盘符，只返回 `root` 下的文件。
+- 目录自动回退到 `index.html`（可用 `index` 参数改名）。
+- 条件请求：`ETag`（size + mtime）与 `Last-Modified`，支持 `If-None-Match` / `If-Modified-Since` → `304`。
+- 单区间 `Range` → `206` + `Content-Range`；非法区间 → `416`；多区间退化为完整响应。
+- 常见扩展名映射 Content-Type，未命中回退 `application/octet-stream`。
+
+### CORS（FireFly::Middleware::CORS）
+
+```raku
+use FireFly::Middleware::CORS;
+
+$app.intercept('Setup', cors(
+    origins     => ['https://example.com'],
+    credentials => True,
+));
+```
+
+- 默认允许任意来源；通配且无凭证时返回 `Access-Control-Allow-Origin: *`。
+- 白名单或启用 `credentials` 时回显具体 Origin，并追加 `Vary: Origin`。
+- 预检（`OPTIONS` + `Access-Control-Request-Method`）直接返回 `204` 并终止后续处理；来源不在白名单时返回 `403`。
+- 可配置 `methods` / `headers` / `max-age` / `expose-headers`。
+
+### 压缩（FireFly::Middleware::Compression）
+
+```raku
+use FireFly::Middleware::Compression;
+
+$app.intercept('Features', compression);
+$app.intercept('Features', compression(threshold => 2048, level => 9));
+```
+
+- 仅当客户端 `Accept-Encoding` 含 gzip、响应为 2xx、body 为 Str/Blob、体积不小于 `threshold`（默认 1024）且 Content-Type 可压缩时启用。
+- 跳过流式（SSE / WebSocket）、HEAD、204/206 与已带 `Content-Encoding` 的响应。
+- 使用 gzip 压缩，写入 `Content-Encoding: gzip` 与 `Vary: Accept-Encoding`。
+
 ### CLI（bin/firefly）
 
 ```powershell
@@ -243,6 +287,7 @@ raku -Ilib -I. bin\firefly --host=127.0.0.1 --port=3000 MyApp
 - 选项必须写在模块名之前（Raku `MAIN` 的解析规则）。
 - 模块需导出 `sub app`，返回 `FireFly::App`（或任意 Cro application）。
 - 默认启用访问日志，`--/log` 关闭。
+- `--drain-timeout`：收到 SIGINT/SIGTERM 后等待在途请求排空的上限（秒），默认 10。
 
 ## 基准（本机 MoarVM，oha 8s）
 
@@ -266,6 +311,9 @@ raku -Ilib t\06-mcp.rakutest
 raku -Ilib t\07-accesslog.rakutest
 raku -Ilib t\08-metrics.rakutest
 raku -Ilib t\09-websocket.rakutest
+raku -Ilib t\10-static.rakutest
+raku -Ilib t\11-cors.rakutest
+raku -Ilib t\12-compression.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：

@@ -1,0 +1,102 @@
+use Test;
+use lib 'lib';
+use NativeCall;
+use Compress::Zlib::Raw;
+use Cro::HTTP::Request;
+use FireFly::App;
+use FireFly::Status;
+use FireFly::Middleware::Compression;
+
+my constant Z_OK         = Compress::Zlib::Raw::Z_OK;
+my constant Z_STREAM_END = Compress::Zlib::Raw::Z_STREAM_END;
+my constant Z_FINISH     = Compress::Zlib::Raw::Z_FINISH;
+
+sub gunzip(Blob $gz --> Blob) {
+    my $strm = z_stream.new;
+    my $rc = inflateInit2($strm, 47);          # 自动识别 gzip/zlib
+    die "inflateInit2 failed: $rc" unless $rc == Z_OK;
+    my $cap = $gz.bytes * 8 + 65536;
+    my $out = buf8.allocate($cap);
+    $strm.set-input($gz);
+    $strm.set-output($out);
+    $rc = inflate($strm, Z_FINISH);
+    inflateEnd($strm);
+    die "inflate failed: $rc" unless $rc == Z_STREAM_END;
+    $out.subbuf(0, $cap - $strm.avail-out).Blob
+}
+
+my $big = 'x' x 4096;
+
+my $app = App.new;
+$app.add('GET', '/big',  -> $ctx { $ctx.text($big) });
+$app.add('GET', '/small', -> $ctx { $ctx.text('tiny') });
+$app.add('GET', '/json', -> $ctx { $ctx.json({ data => 'y' x 2048 }) });
+$app.add('GET', '/png',  -> $ctx {
+    $ctx.content-type = 'image/png';
+    $ctx.body = Buf.new(0 .. 255);
+    Continue
+});
+$app.intercept('Features', compression);
+$app.compile;
+
+sub do-req(Str $method, Str $target, %headers = {}) {
+    my $req = Cro::HTTP::Request.new(
+        method => $method, target => $target, http-version => '1.1'
+    );
+    $req.append-header($_, %headers{$_}.Str) for %headers.keys;
+    $app.handle($req)
+}
+
+sub body-bytes($res --> Blob) { $res.body-blob.result }
+
+subtest '大文本 gzip 压缩并设置 Vary' => {
+    my $res = do-req('GET', '/big', %('accept-encoding' => 'gzip, deflate'));
+    is $res.status, 200, '200';
+    is $res.header('content-encoding'), 'gzip', 'content-encoding';
+    like $res.header('vary'), /'Accept-Encoding'/, 'Vary 含 Accept-Encoding';
+    my $raw = body-bytes($res);
+    ok $raw.bytes < $big.encode.bytes, '压缩后更小';
+    is gunzip($raw).decode('utf-8'), $big, '解压后内容一致';
+};
+
+subtest '客户端不支持 gzip 时不压缩' => {
+    my $res = do-req('GET', '/big');
+    nok $res.header('content-encoding'), '无 content-encoding';
+    is body-bytes($res).decode('utf-8'), $big, '原文';
+};
+
+subtest '低于阈值不压缩' => {
+    my $res = do-req('GET', '/small', %('accept-encoding' => 'gzip'));
+    nok $res.header('content-encoding'), '无 content-encoding';
+    is $res.body.result, 'tiny', '原文';
+};
+
+subtest 'JSON 响应压缩' => {
+    my $res = do-req('GET', '/json', %('accept-encoding' => 'gzip'));
+    is $res.header('content-encoding'), 'gzip', 'content-encoding';
+    like gunzip(body-bytes($res)).decode('utf-8'), /'"data"'/, '解压后是 JSON';
+};
+
+subtest '不可压缩类型跳过' => {
+    my $res = do-req('GET', '/png', %('accept-encoding' => 'gzip'));
+    nok $res.header('content-encoding'), '无 content-encoding';
+    is body-bytes($res).elems, 256, '原始字节';
+};
+
+subtest 'HEAD 不压缩' => {
+    my $res = do-req('HEAD', '/big', %('accept-encoding' => 'gzip'));
+    nok $res.header('content-encoding'), '无 content-encoding';
+};
+
+subtest '自定义阈值' => {
+    my $app2 = App.new;
+    $app2.add('GET', '/big', -> $ctx { $ctx.text($big) });
+    $app2.intercept('Features', compression(threshold => 8192));
+    $app2.compile;
+    my $req = Cro::HTTP::Request.new(method => 'GET', target => '/big', http-version => '1.1');
+    $req.append-header('accept-encoding', 'gzip');
+    my $res = $app2.handle($req);
+    nok $res.header('content-encoding'), '4096 < 8192 不压缩';
+};
+
+done-testing;

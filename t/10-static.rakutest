@@ -1,0 +1,132 @@
+use Test;
+use lib 'lib';
+use Cro::HTTP::Request;
+use FireFly::App;
+use FireFly::Static;
+
+my $dir = $*TMPDIR.add('firefly-static-' ~ (100000..999999).pick);
+$dir.mkdir;
+$dir.add('hello.txt').spurt('hello world');
+$dir.add('a b.txt').spurt('space');
+$dir.add('data.json').spurt('{"ok":true}');
+$dir.add('sub').mkdir;
+$dir.add('sub').add('index.html').spurt('<h1>index</h1>');
+
+sub cleanup {
+    my $sub = $dir.add('sub');
+    $sub.add('index.html').unlink if $sub.add('index.html').e;
+    $sub.rmdir if $sub.d;
+    for $dir.dir -> $f { $f.unlink if $f.f }
+    $dir.rmdir if $dir.d;
+}
+
+my $app = App.new;
+$app.add('GET',  '/assets/{*path}', static-files(root => $dir.Str));
+$app.add('POST', '/assets/{*path}', static-files(root => $dir.Str));
+$app.compile;
+
+sub do-req(Str $method, Str $target, %headers = {}) {
+    my $req = Cro::HTTP::Request.new(
+        method => $method, target => $target, http-version => '1.1'
+    );
+    $req.append-header($_, %headers{$_}.Str) for %headers.keys;
+    $app.handle($req)
+}
+
+sub body-text($res --> Str) {
+    $res.body-blob.result.decode('utf-8')
+}
+
+subtest 'GET 文件与缓存头' => {
+    my $res = do-req('GET', '/assets/hello.txt');
+    is $res.status, 200, '200';
+    like $res.content-type.Str, /'text/plain'/, 'content-type';
+    is body-text($res), 'hello world', 'body';
+    like $res.header('etag'), /^ '"'/, 'etag';
+    like $res.header('last-modified'), /'GMT' $/, 'last-modified';
+    is $res.header('accept-ranges'), 'bytes', 'accept-ranges';
+};
+
+subtest 'HEAD 保留长度不带 body' => {
+    my $res = do-req('HEAD', '/assets/hello.txt');
+    is $res.status, 200, '200';
+    is $res.header('content-length'), '11', 'content-length';
+    is $res.body-blob.result.elems, 0, '无 body';
+};
+
+subtest 'If-None-Match → 304' => {
+    my $etag = do-req('GET', '/assets/hello.txt').header('etag');
+    my $res = do-req('GET', '/assets/hello.txt', %('if-none-match' => $etag));
+    is $res.status, 304, '304';
+    is $res.body-blob.result.elems, 0, '无 body';
+};
+
+subtest 'If-None-Match: * → 304' => {
+    my $res = do-req('GET', '/assets/hello.txt', %('if-none-match' => '*'));
+    is $res.status, 304, '304';
+};
+
+subtest 'If-Modified-Since → 304' => {
+    my $lm = do-req('GET', '/assets/hello.txt').header('last-modified');
+    my $res = do-req('GET', '/assets/hello.txt', %('if-modified-since' => $lm));
+    is $res.status, 304, '304';
+};
+
+subtest 'Range 显式区间 → 206' => {
+    my $res = do-req('GET', '/assets/hello.txt', %(range => 'bytes=0-4'));
+    is $res.status, 206, '206';
+    is $res.header('content-range'), 'bytes 0-4/11', 'content-range';
+    is $res.header('content-length'), '5', 'content-length';
+    is body-text($res), 'hello', 'body';
+};
+
+subtest 'Range 后缀区间 → 206' => {
+    my $res = do-req('GET', '/assets/hello.txt', %(range => 'bytes=-5'));
+    is $res.status, 206, '206';
+    is $res.header('content-range'), 'bytes 6-10/11', 'content-range';
+    is body-text($res), 'world', 'body';
+};
+
+subtest 'Range 开区间 → 206' => {
+    my $res = do-req('GET', '/assets/hello.txt', %(range => 'bytes=6-'));
+    is $res.status, 206, '206';
+    is body-text($res), 'world', 'body';
+};
+
+subtest '非法 Range → 416' => {
+    my $res = do-req('GET', '/assets/hello.txt', %(range => 'bytes=20-30'));
+    is $res.status, 416, '416';
+    is $res.header('content-range'), 'bytes */11', 'content-range';
+};
+
+subtest '目录索引' => {
+    my $res = do-req('GET', '/assets/sub');
+    is $res.status, 200, '200';
+    like $res.content-type.Str, /'text/html'/, 'content-type';
+    is body-text($res), '<h1>index</h1>', 'body';
+};
+
+subtest '百分号解码' => {
+    my $res = do-req('GET', '/assets/a%20b.txt');
+    is $res.status, 200, '200';
+    is body-text($res), 'space', 'body';
+};
+
+subtest '404' => {
+    my $res = do-req('GET', '/assets/missing.txt');
+    is $res.status, 404, '404';
+};
+
+subtest '路径穿越 → 400' => {
+    my $res = do-req('GET', '/assets/../hello.txt');
+    is $res.status, 400, '400';
+};
+
+subtest '非 GET/HEAD → 405' => {
+    my $res = do-req('POST', '/assets/hello.txt');
+    is $res.status, 405, '405';
+    like $res.header('allow'), /'GET'/, 'allow 含 GET';
+};
+
+cleanup;
+done-testing;
