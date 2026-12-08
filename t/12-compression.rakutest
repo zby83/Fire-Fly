@@ -12,29 +12,31 @@ my constant Z_STREAM_END = Compress::Zlib::Raw::Z_STREAM_END;
 my constant Z_FINISH     = Compress::Zlib::Raw::Z_FINISH;
 
 sub gunzip(Blob $gz --> Blob) {
-    my $strm = z_stream.new;
-    my $rc = inflateInit2($strm, 47);          # 自动识别 gzip/zlib
-    if $rc == Z_OK {
-        my $cap = $gz.bytes * 8 + 65536;
-        my $out = buf8.allocate($cap);
-        $strm.set-input($gz);
-        $strm.set-output($out);
-        $rc = inflate($strm, Z_FINISH);
-        inflateEnd($strm);
-        die "inflate failed: $rc" unless $rc == Z_STREAM_END;
-        return $out.subbuf(0, $cap - $strm.avail-out).Blob;
+    # 部分 Linux 发行版（如 Fedora 的 zlib-ng 兼容库）在 Cro 先加载系统 libz 后，
+    # Compress::Zlib::Raw 自带的同名库会被动态链接器去重，inflate 系列调用可能
+    # 返回 -2，偶发还会直接崩溃（进程被信号终止，zef 因此判定测试失败）。
+    # 因此非 Windows 环境统一交给系统 gzip 解压；Windows 无 gzip，继续走原生路径。
+    unless $*DISTRO.is-win {
+        my $tmp = $*TMPDIR.add("ff-gunzip-{$*PID}-{100000.rand.Int}.gz");
+        $tmp.spurt($gz);
+        my $proc = run 'gzip', '-dc', $tmp.Str, :out;
+        my $out = $proc.out.slurp(:bin);
+        $tmp.unlink;
+        die "gzip -dc failed: {$proc.exitcode}" if $proc.exitcode;
+        return $out;
     }
 
-    # 部分 Linux 发行版（如 Fedora 的 zlib-ng 兼容库）在 Cro 先加载系统 libz 后，
-    # Compress::Zlib::Raw 自带的同名库被去重，inflateInit2 会返回 -2；
-    # 此时回退到系统 gzip 解压，避免测试环境差异导致误报。
-    my $tmp = $*TMPDIR.add("ff-gunzip-{$*PID}-{100000.rand.Int}.gz");
-    $tmp.spurt($gz);
-    my $proc = run 'gzip', '-dc', $tmp.Str, :out;
-    my $out = $proc.out.slurp(:bin);
-    $tmp.unlink;
-    die "gzip -dc failed: {$proc.exitcode}" if $proc.exitcode;
-    $out
+    my $strm = z_stream.new;
+    my $rc = inflateInit2($strm, 47);          # 自动识别 gzip/zlib
+    die "inflateInit2 failed: $rc" unless $rc == Z_OK;
+    my $cap = $gz.bytes * 8 + 65536;
+    my $out = buf8.allocate($cap);
+    $strm.set-input($gz);
+    $strm.set-output($out);
+    $rc = inflate($strm, Z_FINISH);
+    inflateEnd($strm);
+    die "inflate failed: $rc" unless $rc == Z_STREAM_END;
+    $out.subbuf(0, $cap - $strm.avail-out).Blob
 }
 
 my $big = 'x' x 4096;

@@ -2,6 +2,12 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v0.12.3 — 测试稳定性
+
+### 修复
+
+- `t/12-compression` 在 Linux 上改用系统 `gzip -dc` 解压校验，不再调用 `Compress::Zlib::Raw` 的 `inflate` 系列。Fedora 的 zlib-ng 兼容库与 Cro 已加载的系统 `libz` 同名去重后，`inflate` 调用在个别情况下会直接终止测试进程（无任何报错输出），使 `zef install` 误判 `Testing [FAIL]`。Windows 无 `gzip`，仍走原生解压路径。
+
 ## v0.12.2 — 测试稳定性
 
 ### 修复
