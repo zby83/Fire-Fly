@@ -2,6 +2,21 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.1.2 — gRPC-Web 基准
+
+### 新增
+
+- `bench/grpc-web.raku`：自启 gRPC-Web 服务，多客户端并发跑一元回显与服务端流，输出成功/错误数、吞吐与延迟 min/mean/p50/p95/p99/max，结束时打印 `firefly_grpc_*` 指标。
+- 支持二进制与 `--text`（base64）两种模式，`--stream-every` / `--payload-size` / `--stream-messages` 可调；text 模式流响应按 padding 边界逐段解码。
+
+### 文档
+
+- README 新增「gRPC-Web 基准」章节；ROADMAP 补充该基准脚本说明。
+
+### 兼容性
+
+- 仅新增脚本与文档，库代码与 API 不变。
+
 ## v1.1.1 — gRPC-Web 收尾
 
 ### 新增
