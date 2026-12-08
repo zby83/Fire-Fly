@@ -333,6 +333,12 @@ class MCPWebSocketTransport is export {
     has JSONRPC $.rpc is required;
     has Str $.path = '/mcp/ws';
     has Numeric $.heartbeat = 15;
+    # Origin 白名单：非空时不匹配的握手返回 403（未携带 Origin 的客户端放行）
+    has @.origin-whitelist;
+    # 单个入站消息字节上限，0 表示不限制；超限以 1009 关闭连接
+    has Int $.max-message-size = 0;
+    # 同时在线会话上限，0 表示不限制；超限的新连接在握手前返回 503
+    has Int $.max-sessions = 0;
     # 新会话建立后回调：(Str $sid, $session)。可用于记录或主动推送
     has $.on-session;
     # 会话结束后回调：(Str $sid)
@@ -348,11 +354,18 @@ class MCPWebSocketTransport is export {
     }
 
     method handle(Context $ctx --> Status) {
+        if $!max-sessions > 0 && self.session-count >= $!max-sessions {
+            return $ctx.halt(:status(503), :msg('Too Many Sessions'));
+        }
+
         my $self = self;
         my $on-session = $!on-session;
         my $on-close = $!on-close;
 
-        ws-jsonrpc($ctx, $!rpc, heartbeat => $!heartbeat, on-session => -> $session {
+        ws-jsonrpc($ctx, $!rpc, heartbeat => $!heartbeat,
+                   origin-whitelist => @!origin-whitelist,
+                   max-message-size => $!max-message-size,
+                   on-session => -> $session {
             my $sid = $self!register($session);
             $on-session($sid, $session) if $on-session.defined;
 

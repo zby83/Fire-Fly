@@ -1,0 +1,181 @@
+use Test;
+use lib 'lib';
+
+use Cro::HTTP::Client;
+use Cro::HTTP::Header;
+use Cro::HTTP::Server;
+use Cro::WebSocket::Client;
+use JSON::Fast;
+use FireFly::App;
+use FireFly::WebSocket;
+use FireFly::RPC::JSONRPC;
+use FireFly::MCP;
+
+# 验证 WebSocket 安全边界：Origin 白名单、消息大小上限、MCP 会话上限。
+
+my $port = 19000 + (^1000).pick;
+my $WS-KEY = 'dGhlIHNhbXBsZSBub25jZQ==';
+
+my $rpc = JSONRPC.new;
+$rpc.register('pong', -> $params, $ctx { 'pong' });
+
+my $transport = MCPWebSocketTransport.new(
+    :$rpc,
+    heartbeat          => 0,
+    origin-whitelist   => ['https://ok.example'],
+    max-sessions       => 1,
+);
+
+my $app = App.new;
+$app.add('GET', '/plain', -> $ctx {
+    web-socket($ctx, -> $s {
+        $s.messages.tap: -> $m { $s.send($m ~~ Str ?? "echo: $m" !! $m) }
+    });
+});
+$app.add('GET', '/guard', -> $ctx {
+    web-socket($ctx, -> $s {
+        $s.messages.tap: -> $m { $s.send($m ~~ Str ?? "echo: $m" !! $m) }
+    }, origin-whitelist => ['https://ok.example']);
+});
+$app.add('GET', '/small', -> $ctx {
+    web-socket($ctx, -> $s {
+        $s.messages.tap: -> $m { $s.send($m ~~ Str ?? $m !! '[binary]') }
+    }, max-message-size => 32);
+});
+$app.add('GET', '/rpc-guard', -> $ctx {
+    ws-jsonrpc($ctx, $rpc, origin-whitelist => ['https://ok.example'], heartbeat => 0);
+});
+$transport.install($app);
+
+my $server = Cro::HTTP::Server.new(
+    host        => '127.0.0.1',
+    :$port,
+    application => $app.as-transform,
+);
+$server.start;
+
+sub ws-headers(Str $origin --> List) {
+    my @h;
+    @h.push: Cro::HTTP::Header.new(name => 'Origin', value => $origin) if $origin.defined;
+    @h
+}
+
+# 握手连接；失败（4xx/5xx）返回 Nil
+sub ws-connect(Str $path, Str :$origin, :$timeout = 5 --> Any) {
+    my $p = Cro::WebSocket::Client.new(
+        uri     => "ws://127.0.0.1:$port$path",
+        headers => ws-headers($origin),
+    ).connect;
+    try {
+        await Promise.anyof($p, Promise.in($timeout));
+        CATCH { default { return Nil } }
+    }
+    return Nil unless $p.status ~~ Kept;
+    my $conn = $p.result;
+    $conn.defined && $conn.can('messages') ?? $conn !! Nil
+}
+
+sub inbox-of($conn --> Channel) {
+    my $inbox = Channel.new;
+    $conn.messages.tap: -> $m {
+        my $blob = await $m.body-blob;
+        $inbox.send: $m.is-text ?? $blob.decode('utf-8') !! $blob;
+    };
+    $inbox
+}
+
+sub recv-text($inbox, :$timeout = 5 --> Any) {
+    my $p = start { $inbox.receive };
+    await Promise.anyof($p, Promise.in($timeout));
+    $p.status ~~ Kept ?? $p.result !! Nil
+}
+
+# 用带升级头的普通 GET 取握手状态码（只用于预期失败的场景）
+sub handshake-status(Str $path, Str :$origin --> Int) {
+    my @h = Cro::HTTP::Header.new(name => 'Upgrade', value => 'websocket'),
+             Cro::HTTP::Header.new(name => 'Connection', value => 'Upgrade'),
+             Cro::HTTP::Header.new(name => 'Sec-WebSocket-Version', value => '13'),
+             Cro::HTTP::Header.new(name => 'Sec-WebSocket-Key', value => $WS-KEY);
+    @h.append(ws-headers($origin));
+    my $res;
+    try {
+        $res = await Cro::HTTP::Client.get("http://127.0.0.1:$port$path", headers => @h);
+        CATCH { default { $res = .response if .?response } }
+    }
+    $res.defined ?? $res.status !! 0
+}
+
+subtest '未配置白名单时不校验 Origin' => {
+    my $conn = ws-connect('/plain', origin => 'https://evil.example');
+    ok $conn.defined, '任意 Origin 均可连接';
+    my $inbox = inbox-of($conn);
+    $conn.send('hi');
+    is recv-text($inbox), 'echo: hi', '消息正常收发';
+    await $conn.close;
+};
+
+subtest 'Origin 白名单' => {
+    is handshake-status('/guard', origin => 'https://evil.example'), 403, '不匹配返回 403';
+
+    my $conn = ws-connect('/guard', origin => 'https://OK.example');
+    ok $conn.defined, '白名单匹配忽略大小写';
+    await $conn.close;
+
+    my $no-origin = ws-connect('/guard');
+    ok $no-origin.defined, '未携带 Origin 的客户端放行';
+    await $no-origin.close;
+
+    nok ws-connect('/guard', origin => 'https://evil.example').defined, '不匹配的 WS 连接失败';
+};
+
+subtest 'JSON-RPC 传输透传 Origin 白名单' => {
+    is handshake-status('/rpc-guard', origin => 'https://evil.example'), 403, '不匹配返回 403';
+
+    my $conn = ws-connect('/rpc-guard', origin => 'https://ok.example');
+    ok $conn.defined, '匹配时可连接';
+    my $inbox = inbox-of($conn);
+    $conn.send('{"jsonrpc":"2.0","id":1,"method":"pong"}');
+    my %r = from-json(recv-text($inbox));
+    is %r<id>, 1, 'JSON-RPC id 返回';
+    is %r<result>, 'pong', 'JSON-RPC 正常响应';
+    await $conn.close;
+};
+
+subtest '入站消息大小上限' => {
+    my $conn = ws-connect('/small');
+    ok $conn.defined, '连接成功';
+    my $inbox = inbox-of($conn);
+
+    $conn.send('hi');
+    is recv-text($inbox), 'hi', '小于上限的消息正常回显';
+
+    $conn.send('x' x 100);
+    await Promise.anyof($conn.closer, Promise.in(3));
+    ok $conn.closer.status ~~ Kept, '超限后服务端关闭连接';
+
+    nok recv-text($inbox, timeout => 0.5).defined, '超限消息不会被投递';
+};
+
+subtest 'MCP WS 会话上限' => {
+    is handshake-status('/mcp/ws', origin => 'https://evil.example'), 403, 'MCP 传输校验 Origin';
+
+    my $first = ws-connect('/mcp/ws', origin => 'https://ok.example');
+    ok $first.defined, '第一个会话建立';
+
+    for ^40 { last if $transport.session-count() == 1; sleep 0.05 }
+    is $transport.session-count(), 1, '会话已登记';
+
+    is handshake-status('/mcp/ws', origin => 'https://ok.example'), 503, '超过上限返回 503';
+    nok ws-connect('/mcp/ws', origin => 'https://ok.example').defined, '超限连接失败';
+
+    await $first.close;
+    for ^40 { last if $transport.session-count() == 0; sleep 0.05 }
+    is $transport.session-count(), 0, '断开后释放名额';
+
+    my $again = ws-connect('/mcp/ws', origin => 'https://ok.example');
+    ok $again.defined, '释放后可重新连接';
+    await $again.close;
+};
+
+$server.stop;
+done-testing;

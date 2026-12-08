@@ -130,8 +130,9 @@ class JSONRPC is export {
 
 # JSON-RPC over WebSocket：把当前请求升级为 WS，每条文本帧交给 handle-payload，
 # 有响应则回发 JSON 文本；通知（无 id）不回复。:&on-session 在连接建立时回调，
-# 可用于服务端主动推送（session.send）。
+# 可用于服务端主动推送（session.send）。并透传 Origin 白名单与消息大小上限。
 sub ws-jsonrpc(Context $ctx, JSONRPC:D $rpc, Numeric :$heartbeat = 0,
+                :@origin-whitelist, Int :$max-message-size = 0,
                 :&on-session --> Status) is export {
     web-socket($ctx, -> $session {
         &on-session($session) if &on-session.defined;
@@ -142,5 +143,6 @@ sub ws-jsonrpc(Context $ctx, JSONRPC:D $rpc, Numeric :$heartbeat = 0,
                 $session.send(to-json($out, :!pretty)) if $out.defined;
             }
         };
-    }, heartbeat => $heartbeat)
+    }, heartbeat => $heartbeat, origin-whitelist => @origin-whitelist,
+       max-message-size => $max-message-size)
 }

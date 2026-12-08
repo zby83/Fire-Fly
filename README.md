@@ -2,6 +2,8 @@
 
 基于 Cro::HTTP 的小型 FireFly 框架：段匹配路由 + 洋葱中间件 + JSON-RPC 2.0 / MCP / SSE / WebSocket，内置静态文件、CORS 与 gzip 压缩。
 
+后续计划见 [ROADMAP.md](ROADMAP.md)。
+
 ## 快速开始
 
 ```raku
@@ -168,6 +170,7 @@ $app.add('GET', '/rpc-ws', -> $ctx { ws-jsonrpc($ctx, $rpc) });
 
 - 每条文本帧交给 `handle-payload`，有响应则回发 JSON 文本；通知不回复，批量以 JSON 数组返回。
 - 非文本帧忽略；`:heartbeat => 秒数` 可开启服务端 Ping，`:&on-session` 在连接建立时回调以便推送。
+- `:origin-whitelist` / `:max-message-size` 原样透传给 `web-socket`，用于 Origin 校验与入站大小上限。
 
 ### MCP（FireFly::MCP）
 
@@ -222,6 +225,8 @@ $ws.session-count;                 # 当前连接数
 - 客户端连接后直接发送 JSON-RPC 文本帧；`initialize` / `tools/*` / `resources/*` / `prompts/*` 复用同一注册表。
 - `send()` 向指定会话推送文本消息（通常是 MCP notification）；未知会话返回 `False`，断开后自动清理。
 - `heartbeat` 默认 15 秒（WS Ping）；`:path` 可改挂载路径。
+- `origin-whitelist` / `max-message-size` 直接透传给底层 `web-socket`，语义同上。
+- `max-sessions => N`：并发会话上限，默认 0 不限制；超限时在握手前返回 `503 Too Many Sessions`，避免先建连再踢。
 
 ### SSE（FireFly::SSE）
 
@@ -287,6 +292,9 @@ $app.add('GET', '/ws', -> $ctx {
 - `$session.send(Str)` / `$session.send(Blob)` / `$session.ping` / `$session.close(:$reason)`：出站与关闭；`closed-promise` 在会话结束时 kept。
 - `heartbeat => 秒数`：服务端定时发送 Ping（客户端自动回 Pong），默认 0 关闭。
 - `send-buffer => N`：出站 Channel 容量，默认 32；写满时 `send` 阻塞，形成背压。
+- `origin-whitelist => [...]`：浏览器 `Origin` 白名单。默认空表示不校验；携带 `Origin` 但不在白名单内时返回 `403 Forbidden`（不区分大小写）；未携带 `Origin` 的非浏览器客户端放行。
+- `max-message-size => N`：入站单条消息字节上限，默认 0 不限制；超限以 `1009 message too big` 关闭连接，该消息不会投递给 `$session.messages`。
+- 入站解析出现协议错误时以 `1002 protocol error` 关闭连接。
 - 适配层会识别升级请求并跳过请求体缓冲，`body-byte-stream` 直接交给帧管线。
 
 ### 指标（FireFly::Metrics）
@@ -477,6 +485,7 @@ raku -Ilib t\16-keepalive-integration.rakutest
 raku -Ilib t\17-request-timeout.rakutest
 raku -Ilib t\18-ws-broadcast-example.rakutest
 raku -Ilib t\19-rpc-ws.rakutest
+raku -Ilib t\20-ws-security.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：

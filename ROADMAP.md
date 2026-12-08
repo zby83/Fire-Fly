@@ -1,0 +1,71 @@
+# FireFly Roadmap
+
+基线：v0.9.0。目标：在 v1.0 API 冻结前补齐协议一致性、安全边界与生产化验证。
+范围依据：[开发文档](../Raku-WebFramework-可行性分析.md) 的 M0～M5 与风险登记册。
+
+## 一、对照开发文档的完成情况
+
+| 里程碑 | 状态 | 主要内容 | 版本 |
+| --- | --- | --- | --- |
+| M1 核心 | 已完成 | Status / Context / Handler / Router（段匹配）/ 洋葱中间件 / 错误边界 | 0.1.0 |
+| M2 适配 + HTTP 完整度 | 已完成 | transform、body 上限与读超时、整体超时、静态文件与 Range、CORS、gzip、SSE、优雅停机、keep-alive、TLS | 0.2.0～0.6.0 |
+| M3 WebSocket | 已完成 | 握手校验、会话、心跳、背压；示例广播与浏览器演示页 | 0.2.0 / 0.7.0 |
+| M4 JSON-RPC + MCP | 部分完成 | 批量 / 通知 / 错误码、MCP 工具资源提示词、Streamable HTTP、WebSocket 传输、WS Origin 校验与安全边界 | 0.2.0～0.9.0 |
+| M5 工程化 | 部分完成 | 示例应用、CI 双平台、bench 脚本、README | 0.3.0～0.9.0 |
+
+M4 未完成的部分是**协议一致性测试**（开发文档风险登记册中的中高风险项）；Origin 校验与 WebSocket 安全边界已在 0.9.0 完成。
+
+## 二、下一步优先级
+
+### P0 协议一致性
+
+- 用 JSON-RPC 2.0 官方测试向量覆盖：位置参数 / 命名参数、通知、空批量、全通知批量、非法请求对象、`id: null`、方法不存在、参数非法。
+- MCP Streamable HTTP 规范清单：`Origin` 校验（非法返回 403）、`MCP-Protocol-Version` 缺失与不支持的降级策略、SSE `event id` + `Last-Event-ID` 续传、`DELETE` 不允许时返回 405、`Accept` / `Content-Type` 矩阵、JSON 响应必须声明 `application/json`。
+- 在文档中明确：MCP over WebSocket 属扩展传输，不替代标准 Streamable HTTP。
+
+验收：新增 `t/21-jsonrpc-conformance`、`t/22-mcp-http-conformance`，全部通过。
+
+### P0 安全边界（0.9.0 已完成）
+
+- WebSocket `Origin` 校验：`origin-whitelist` 白名单，默认关闭（不配置即不校验）。
+- 入站消息大小上限：`max-message-size`，超限按 1009 关闭，协议错误按 1002 关闭。
+- MCP WS 会话数上限：`max-sessions`，超限握手前返回 503。
+- 待补：文档明确默认绑定 `127.0.0.1`、反向代理下的头部信任边界、DNS rebinding 提示。
+
+### P1 生产化
+
+- 指标补齐：WS / MCP 连接数、消息数、拒绝数；SSE 订阅数。
+- 优雅停机覆盖长连接：主动关闭 WS / SSE 会话并等待排空。
+- 基准结论落表：M0 Go/No-Go 判据（目标 RPS 与 p99 需先确定）。
+- 部署样例：Linux + nginx + systemd，多进程共享端口的说明（Windows 不支持 SO_REUSEPORT）。
+- 长稳脚本：WS 广播、SSE 订阅、MCP 会话的持续收发与断连重连。
+
+### P1 工程化收尾
+
+- `CHANGELOG.md`：按版本汇总变更。
+- 发布流程：`zef install` 实际安装验证、标签与 META6 版本一致性检查。
+- API 冻结评审：对照 SemVer 列出 v1.0 承诺面与不允许的破坏性变更。
+
+### P2 延后（v1.1+，按需）
+
+- gRPC-Web（一元 + 服务端流）。
+- GraphQL 可选适配（先验证 `GraphQL:ver<0.6.2>` 可维护性）。
+- 模板、静态站点等非核心能力：保持不做。
+
+## 三、版本节奏
+
+| 版本 | 主题 | 交付物 / 验收 |
+| --- | --- | --- |
+| v0.9.0 | WebSocket Origin 校验 + 安全边界 | `t/20-ws-security`；`origin-whitelist`、`max-message-size`、1002/1009 关闭、MCP `max-sessions`；README / 开发文档同步 |
+| v0.10.0 | 协议一致性 | `t/21` JSON-RPC 官方向量、`t/22` MCP Streamable HTTP 规范清单 |
+| v0.11.0 | 生产化 | 指标补齐、长稳脚本、部署样例、基准结论表 |
+| v0.12.0 | 发布准备 | `CHANGELOG.md`、`zef install` 验证、API 冻结评审清单 |
+| v1.0.0 | API 冻结 | SemVer 1.0 兼容承诺，冻结清单全部通过 |
+| v1.1.0 | 可选协议 | gRPC-Web / GraphQL 适配（按实际需求触发） |
+
+## 四、需要拍板的决策
+
+1. **性能目标**：单进程 RPS 与 p99 的具体数值，决定 M0 的 Go/No-Go 判定。
+2. **部署平台**：是否锁定 Linux + nginx（Windows 无 SO_REUSEPORT）。
+3. **API 冻结**：v1.0 的时间点，以及是否允许在此之前做破坏性变更。
+4. **Origin 默认策略**：已确定默认关闭（不配置即不校验，兼容优先）；如需更严格可按路由开启白名单。

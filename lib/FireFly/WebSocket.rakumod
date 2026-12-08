@@ -35,6 +35,15 @@ sub handshake-status(Cro::HTTP::Request $req --> Int) {
     0
 }
 
+# Origin 校验：白名单为空时不校验；请求未携带 Origin（非浏览器客户端）时放行；
+# 携带时与白名单做不区分大小写的精确匹配。浏览器总会发送 Origin，可防跨站劫持。
+sub origin-allowed(Cro::HTTP::Request $req, @whitelist --> Bool) is export {
+    return True unless @whitelist.elems;
+    my $origin = $req.header('origin') // '';
+    return True unless $origin.trim.chars;
+    so @whitelist.first({ .trim.lc eq $origin.trim.lc });
+}
+
 # 一个 WebSocket 会话：messages 是解码后的入站消息（文本 Str / 二进制 Blob），
 # send / ping / close 用于出站。出站 Channel 带缓冲，写满时 send 会阻塞形成背压。
 class WebSocketSession is export {
@@ -140,8 +149,11 @@ class WebSocketSession is export {
 # 在路由处理器中把当前请求升级为 WebSocket。
 #   web-socket($ctx, -> $session { $session.messages.tap: -> $m { ... } });
 # 返回 FireFly::Status，可直接作为处理器返回值。
+#   :@origin-whitelist   非空时校验 Origin，不匹配返回 403（未携带 Origin 的客户端放行）
+#   :$max-message-size   单个入站消息字节上限，0 表示不限制；超限以 1009 关闭连接
 sub web-socket(Context $ctx, &handler, Numeric :$heartbeat = 0,
-               Int :$send-buffer = 32 --> Status) is export {
+               Int :$send-buffer = 32, :@origin-whitelist,
+               Int :$max-message-size = 0 --> Status) is export {
     my $req = $ctx.request;
     die 'web-socket requires a Cro::HTTP::Request' without $req;
 
@@ -157,6 +169,11 @@ sub web-socket(Context $ctx, &handler, Numeric :$heartbeat = 0,
         }
     }
 
+    unless origin-allowed($req, @origin-whitelist) {
+        $ctx.text('Forbidden', :status(403));
+        return Stop;
+    }
+
     my $key = $req.header('sec-websocket-key');
     $ctx.status = 101;
     $ctx.header('upgrade', 'websocket');
@@ -167,8 +184,17 @@ sub web-socket(Context $ctx, &handler, Numeric :$heartbeat = 0,
     my &block = -> $in, $on-close {
         my $session = WebSocketSession.new(
             messages => supply {
+                # 上游解析失败（非法帧等）按协议错误关闭
+                QUIT {
+                    try $session.close(1002, reason => 'protocol error');
+                }
+
                 whenever $in -> Cro::WebSocket::Message $m {
                     my $blob = await $m.body-blob;
+                    if $max-message-size > 0 && $blob.elems > $max-message-size {
+                        try $session.close(1009, reason => 'message too big');
+                        done;
+                    }
                     emit $m.is-text ?? $blob.decode('utf-8') !! $blob;
                 }
             },
