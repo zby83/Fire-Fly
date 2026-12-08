@@ -2,6 +2,24 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.3.0 — WebSocket 房间与广播
+
+### 新增
+
+- `FireFly::WebSocket::Hub` / `WebSocketHub`：会话按房间聚合，支持 `join` / `leave`、`broadcast(Str|Blob, :$room, :$except)`、`send-to`、`count` / `connections` / `rooms` / `members`。
+- 会话关闭后自动离开所有房间；显式 `leave` 与自动清理幂等，空房间自动移除。
+- 支持显式会话 id（`join(..., id => 'x')`，重复 id 报错）与会话反查（`session-id`）；同一会话可同时加入多个房间。
+- 传入 `:metrics` 时维护 `firefly_ws_room_sessions{room}` 仪表。
+
+### 变更
+
+- 示例应用 `/ws` 改用 `WebSocketHub`，支持 `?room=名称` 的房间隔离；`/ws/clients` 返回连接数与房间列表。
+- `t/18-ws-broadcast-example` 行为保持；新增 `t/27-ws-hub` 覆盖房间隔离、排除发送者、二进制与自动清理。
+
+### 兼容性
+
+- 仅新增模块与示例改动，`web-socket` / `WebSocketSession` 等既有 API 不变。
+
 ## v1.2.0 — MCP 2025-06-18
 
 ### 新增

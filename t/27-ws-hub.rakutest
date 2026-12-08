@@ -1,0 +1,167 @@
+use Test;
+use lib 'lib';
+
+use FireFly::Metrics;
+use FireFly::WebSocket;
+use FireFly::WebSocket::Hub;
+
+# WebSocket 房间/广播中心：加入/离开、房间隔离、排除发送者、
+# 定向与二进制发送、关闭后自动清理、指标同步。
+
+sub mk-session(--> List) {
+    my $closed = Promise.new;
+    my $session = WebSocketSession.new(
+        messages => supply { },
+        on-close => $closed,
+    );
+    my $inbox = Channel.new;
+    $session.outgoing.tap: -> $m {
+        my $blob = await $m.body-blob;
+        $inbox.send: $m.is-text ?? $blob.decode('utf-8') !! $blob;
+    };
+    ($session, $inbox, $closed)
+}
+
+# 取一条出站消息；超时返回 Nil
+sub recv($inbox, :$timeout = 2 --> Any) {
+    my $p = start { $inbox.receive };
+    await Promise.anyof($p, Promise.in($timeout));
+    return Nil unless $p.status ~~ Kept;
+    $p.result
+}
+
+sub wait-until(&cond, :$timeout = 3 --> Bool) {
+    my $deadline = now + $timeout;
+    while now < $deadline {
+        return True if &cond();
+        sleep 0.02;
+    }
+    False
+}
+
+subtest '加入、计数与房间列表' => {
+    my $hub = WebSocketHub.new;
+    my ($a, $a-in, $a-closed) = mk-session();
+    my ($b, $b-in, $b-closed) = mk-session();
+
+    my $id-a = $hub.join($a);
+    my $id-b = $hub.join($b);
+
+    ok $id-a.chars, 'join 返回会话 id';
+    isnt $id-a, $id-b, '不同会话 id 不同';
+    is $hub.count, 2, '默认房间 2 个成员';
+    is $hub.connections, 2, '总连接数 2';
+    is-deeply $hub.rooms, ('default',), '房间列表只含默认房间';
+    is-deeply $hub.members, ($id-a, $id-b).sort.List, '成员 id 与加入顺序无关';
+    is $hub.join($a), $id-a, '重复 join 复用原 id';
+
+    my ($c, $c-in, $c-closed) = mk-session();
+    $hub.join($c, 'lobby');
+    is $hub.count(room => 'lobby'), 1, 'lobby 房间 1 个成员';
+    is $hub.count, 2, '默认房间数量不受影响';
+    is-deeply $hub.rooms, ('default', 'lobby'), '房间列表按字典序';
+    is $hub.connections, 3, '总连接数 3';
+};
+
+subtest '房间隔离广播与默认房间' => {
+    my $hub = WebSocketHub.new;
+    my ($a, $a-in, $a-closed) = mk-session();
+    my ($b, $b-in, $b-closed) = mk-session();
+    my ($c, $c-in, $c-closed) = mk-session();
+    my ($d, $d-in, $d-closed) = mk-session();
+
+    $hub.join($a, 'lobby');
+    $hub.join($b, 'lobby');
+    $hub.join($c);
+    $hub.join($d, 'other');
+
+    is $hub.broadcast('hi', room => 'lobby'), 2, 'lobby 广播返回 2';
+    is recv($a-in), 'hi', 'A 收到 lobby 广播';
+    is recv($b-in), 'hi', 'B 收到 lobby 广播';
+    is recv($d-in, timeout => 0.2), Nil, '其他房间成员收不到 lobby 广播';
+
+    is $hub.broadcast('all'), 1, '默认房间广播返回 1';
+    is recv($c-in), 'all', '只有默认房间成员收到';
+};
+
+subtest '排除发送者' => {
+    my $hub = WebSocketHub.new;
+    my ($a, $a-in, $a-closed) = mk-session();
+    my ($b, $b-in, $b-closed) = mk-session();
+
+    my $id-a = $hub.join($a, 'chat');
+    $hub.join($b, 'chat');
+
+    is $hub.broadcast('only-b', room => 'chat', except => $id-a), 1, '排除后只剩 1 个接收者';
+    is recv($b-in), 'only-b', 'B 收到消息';
+    is recv($a-in, timeout => 0.2), Nil, 'A 被排除';
+};
+
+subtest '定向发送与二进制广播' => {
+    my $hub = WebSocketHub.new;
+    my ($a, $a-in, $a-closed) = mk-session();
+    my ($b, $b-in, $b-closed) = mk-session();
+
+    my $id-a = $hub.join($a, 'r');
+    $hub.join($b, 'r');
+
+    ok $hub.send-to($id-a, 'dm'), '定向发送成功';
+    is recv($a-in), 'dm', 'A 收到定向消息';
+    ok !$hub.send-to('missing', 'x'), '未知会话返回 False';
+
+    my $blob = Blob.new(1, 2, 3);
+    is $hub.broadcast($blob, room => 'r'), 2, '二进制广播返回 2';
+    my $got-a = recv($a-in);
+    ok $got-a ~~ Blob, 'A 收到二进制';
+    is $got-a.elems, 3, '二进制内容完整';
+    ok (recv($b-in)) ~~ Blob, 'B 收到二进制';
+};
+
+subtest '离开房间与关闭后自动清理' => {
+    my $hub = WebSocketHub.new;
+    my ($a, $a-in, $a-closed) = mk-session();
+    my ($b, $b-in, $b-closed) = mk-session();
+
+    $hub.join($a, 'r1');
+    $hub.join($a, 'r2');
+    $hub.join($b, 'r1');
+    is $hub.connections, 2, '两个会话';
+
+    $hub.leave($a, room => 'r1');
+    is $hub.count(room => 'r1'), 1, 'A 离开 r1 后只剩 B';
+    is $hub.count(room => 'r2'), 1, 'A 仍在 r2';
+
+    $hub.leave($a);
+    is $hub.count(room => 'r2'), 0, 'A 离开全部房间';
+    is $hub.connections, 1, '只剩 B';
+    is-deeply $hub.rooms, ('r1',), '空房间被移除';
+
+    $b.close;
+    ok wait-until({ $hub.count(room => 'r1') == 0 }), '关闭后自动移出房间';
+    is $hub.connections, 0, '会话登记已清理';
+    is-deeply $hub.rooms, (), '没有残留房间';
+};
+
+subtest '显式 id 与会话查询' => {
+    my $hub = WebSocketHub.new;
+    my ($a, $a-in, $a-closed) = mk-session();
+    my ($b, $b-in, $b-closed) = mk-session();
+
+    is $hub.join($a, 'x', id => 'custom'), 'custom', '可使用显式 id';
+    is $hub.session-id($a), 'custom', '按会话反查 id';
+    throws-like { $hub.join($b, 'x', id => 'custom') }, Exception, '重复 id 报错';
+};
+
+subtest '房间会话数指标' => {
+    my $registry = MetricsRegistry.new;
+    my $hub = WebSocketHub.new(metrics => $registry);
+    my ($a, $a-in, $a-closed) = mk-session();
+
+    $hub.join($a, 'metrics-room');
+    like $registry.render, /'firefly_ws_room_sessions{room="metrics-room"} 1'/, '加入后房间指标为 1';
+
+    $hub.leave($a);
+    like $registry.render, /'firefly_ws_room_sessions{room="metrics-room"} 0'/, '离开后房间指标为 0';
+};
+
+done-testing;

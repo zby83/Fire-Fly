@@ -103,8 +103,8 @@ raku -Ilib -Iexamples bin\firefly --port=3000 MyApp
 | `GET /static/grpc.html` | gRPC-Web 演示页（手写帧头的一元回显与服务端流） |
 | `POST /grpc/demo.Echo/Echo` | gRPC-Web 一元回显（原始字节透传） |
 | `POST /grpc/demo.Echo/Stream` | gRPC-Web 服务端流（每 150ms 一条，共 5 条） |
-| `GET /ws` | WebSocket 升级端点，文本消息以 JSON 广播给所有连接 |
-| `GET /ws/clients` | 当前 WebSocket 连接数（JSON） |
+| `GET /ws` | WebSocket 升级端点，文本消息以 JSON 广播给同房间连接（`?room=名称`，默认 `default`） |
+| `GET /ws/clients` | 当前 WebSocket 连接数与房间列表（JSON） |
 | `GET /metrics` | Prometheus 文本格式指标 |
 
 会话流程：
@@ -363,6 +363,33 @@ $app.add('GET', '/ws', -> $ctx {
 - 入站解析出现协议错误时以 `1002 protocol error` 关闭连接。
 - 适配层会识别升级请求并跳过请求体缓冲，`body-byte-stream` 直接交给帧管线。
 
+#### 房间与广播（FireFly::WebSocket::Hub）
+
+`WebSocketHub` 在 `web-socket` 之上维护房间表，负责广播、排除发送者与关闭清理：
+
+```raku
+use FireFly::WebSocket::Hub;
+
+my $hub = WebSocketHub.new;
+
+$app.add('GET', '/ws', -> $ctx {
+    my Str $room = $ctx.query-param('room') || 'default';
+    web-socket($ctx, -> $session {
+        my $id = $hub.join($session, $room);
+        $session.messages.tap: -> $m {
+            $hub.broadcast($m, room => $room, except => $id);   # 转发给同房间其他人
+        };
+    });
+});
+```
+
+- `join($session, *@rooms, :$id)`：加入房间并返回会话 id；省略房间时加入 `default-room`（默认 `default`）。同一会话可加入多个房间，重复 join 复用原 id；会话关闭后自动清理，显式 `leave` 与自动清理幂等。
+- `leave($session | $id, :$room)`：离开指定房间；省略 `:room` 时离开全部房间，空房间自动移除。
+- `broadcast($text | $blob, :$room, :$except)`：向房间广播并返回接收者数量，`except` 常用于排除发送者。
+- `send-to($id, $text | $blob)`：定向发送，会话不存在返回 `False`。
+- `count(:$room)` / `connections` / `rooms` / `members(:$room)` / `session-id($session)`：统计与查询。
+- `WebSocketHub.new(default-room => 'lobby', metrics => $registry)`：可配置默认房间与指标；传入 `:metrics` 时维护 `firefly_ws_room_sessions{room}`。
+
 ### gRPC-Web（FireFly::GRPC::Web）
 
 按原始 protobuf 字节透传的一元 + 服务端流适配，不依赖第三方 protobuf 运行时：
@@ -434,6 +461,7 @@ MCPWebSocketTransport.new(:$rpc, metrics => $registry);           # MCP WS
 | `firefly_ws_connections` | gauge | - | 当前 WebSocket 连接数 |
 | `firefly_ws_messages_total` | counter | `direction=in/out` | WebSocket 收发消息数 |
 | `firefly_ws_rejected_total` | counter | `reason=handshake/version/origin` | 被拒绝的 WebSocket 握手数 |
+| `firefly_ws_room_sessions` | gauge | `room` | 每个房间的 WebSocket 会话数（使用 `WebSocketHub` 时） |
 | `firefly_sse_connections` | gauge | - | 当前活跃 SSE 流数（流结束时回落） |
 | `firefly_mcp_sessions` | gauge | `transport=http/ws` | 当前 MCP 会话数 |
 | `firefly_mcp_messages_total` | counter | `transport` | MCP 消息数 |
@@ -773,7 +801,7 @@ CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-late
 
 - 无原生 gRPC / GraphQL / Protobuf 支持；gRPC-Web 仅按原始字节透传，不做消息压缩与 deadline 传播。
 - 路由器仅段匹配 + 约束白名单，不支持运行时正则。
-- WebSocket 为单条连接内的帧级收发，不含房间/广播模型；需要广播请自行维护会话集合并调用 `send`，可参考示例应用的 `/ws` 广播实现。
+- WebSocket 房间/广播由可选模块 `FireFly::WebSocket::Hub` 提供，限于单进程内存；多实例需接入外部消息总线。
 - 会话存储在进程内存中，多进程/重启不共享；需要分布式会话请替换存储实现。
 - Keep-Alive 为应用层空闲计时（按连接结束响应流），不修改 TCP socket 选项。
 - 整体请求超时为可选的每请求工作线程实现（同步管道无法抢占），默认关闭；超时后处理器可能仍在后台执行。
