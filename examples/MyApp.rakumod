@@ -5,6 +5,7 @@ use FireFly::Metrics;
 use FireFly::Middleware::CORS;
 use FireFly::Middleware::Compression;
 use FireFly::Middleware::Metrics;
+use FireFly::Session;
 use FireFly::Static;
 
 # 示例应用：路由、JSON、中间件、静态文件、指标端点。
@@ -34,7 +35,21 @@ HTML
     });
 
     $app.add('GET', '/hello/{name:alpha}', -> $ctx {
-        $ctx.json({ hello => $ctx.params<name>.Str })
+        $ctx.json({
+            greeting => ($ctx.query-param('greeting') || 'hello'),
+            name     => $ctx.params<name>.Str,
+        })
+    });
+
+    # 表单 + 会话：POST /login 提交 user，服务端写入内存会话并下发 Cookie
+    $app.add('POST', '/login', -> $ctx {
+        my Str $user = $ctx.form-value('user');
+        $ctx.attrs<session><user> = $user;
+        $ctx.json({ user => $user })
+    });
+
+    $app.add('GET', '/me', -> $ctx {
+        $ctx.json({ user => $ctx.attrs<session><user> // Nil })
     });
 
     $app.add('GET', '/users/{id:int}', -> $ctx {
@@ -53,6 +68,7 @@ HTML
 
     # 中间件：phase 只决定编译次序，运行时统一是洋葱链
     $app.intercept('Setup', cors());
+    $app.intercept('Setup', session-middleware());
     $app.intercept('Features', compression(threshold => 512));
     $app.intercept('Monitoring', metrics($registry));
 

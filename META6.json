@@ -1,6 +1,6 @@
 {
   "name": "FireFly",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "authors": ["Rakuish"],
   "license": "Artistic-2.0",
   "description": "A small, Cro-based web framework with an onion pipeline and segment-based routing.",
@@ -22,7 +22,8 @@
     "FireFly::Middleware::AccessLog": "lib/FireFly/Middleware/AccessLog.rakumod",
     "FireFly::Middleware::CORS": "lib/FireFly/Middleware/CORS.rakumod",
     "FireFly::Middleware::Compression": "lib/FireFly/Middleware/Compression.rakumod",
-    "FireFly::Static": "lib/FireFly/Static.rakumod"
+    "FireFly::Static": "lib/FireFly/Static.rakumod",
+    "FireFly::Session": "lib/FireFly/Session.rakumod"
   },
   "bin": [
     "bin/firefly"

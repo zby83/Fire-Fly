@@ -1,0 +1,100 @@
+use Test;
+use lib 'lib';
+use Cro::HTTP::Request;
+use FireFly::App;
+use FireFly::Session;
+
+sub do-req($app, Str $method, Str $target, %headers = {}) {
+    my $req = Cro::HTTP::Request.new(
+        method => $method, target => $target, http-version => '1.1'
+    );
+    $req.append-header($_, %headers{$_}) for %headers.keys;
+    $app.handle($req)
+}
+
+sub sid($res --> Str) {
+    my $sc = $res.header('set-cookie');
+    return '' without $sc;
+    ($sc ~~ /'firefly.sid=' (<[0..9a..f]>+) /) ?? ~$0 !! ''
+}
+
+subtest 'SessionStore 基本操作' => {
+    my $store = SessionStore.new(ttl => 60);
+    my $id = $store.create;
+    ok $id.chars == 32, 'id 长度 32';
+    ok $store.has($id), 'has 命中';
+    my $s = $store.get($id);
+    $s<user> = 'alice';
+    is $store.get($id)<user>, 'alice', 'get 返回同一引用';
+
+    $store.drop($id);
+    nok $store.has($id), 'drop 后不可见';
+    is $store.elems, 0, '已清空';
+};
+
+subtest '按 ttl 过期' => {
+    my $store = SessionStore.new(ttl => 0.2);
+    my $id = $store.create;
+    ok $store.has($id), '刚创建有效';
+    sleep 0.3;
+    nok $store.has($id), '超时后失效';
+};
+
+subtest '容量上限淘汰' => {
+    my $store = SessionStore.new(:max-sessions(2));
+    my $a = $store.create; sleep 0.01;
+    my $b = $store.create; sleep 0.01;
+    my $c = $store.create;
+    ok $store.elems <= 2, '不超过上限';
+    nok $store.has($a), '最早的被淘汰';
+    ok $store.has($c), '最新的保留';
+};
+
+my $store = SessionStore.new(ttl => 60);
+my $app = App.new;
+$app.intercept('Setup', session-middleware($store));
+$app.add('GET',  '/me',    -> $ctx { $ctx.text($ctx.attrs<session><user> // 'anonymous') });
+$app.add('POST', '/login', -> $ctx { $ctx.attrs<session><user> = 'alice'; $ctx.text('ok') });
+$app.compile;
+
+subtest '新会话下发 Cookie 并保持状态' => {
+    my $r1 = do-req($app, 'GET', '/me');
+    is $r1.body.result, 'anonymous', '首次访问无用户';
+    my $id = sid($r1);
+    ok $id.chars == 32, '下发 firefly.sid';
+    like ($r1.header('set-cookie') // ''), /'HttpOnly'/, 'HttpOnly';
+    like ($r1.header('set-cookie') // ''), /'SameSite=Lax'/, 'SameSite';
+
+    my %cookie = %('cookie' => "firefly.sid=$id");
+    my $r2 = do-req($app, 'POST', '/login', %cookie);
+    is $r2.status, 200, '登录 200';
+    is sid($r2), '', '已有会话不重复下发 Cookie';
+
+    my $r3 = do-req($app, 'GET', '/me', %cookie);
+    is $r3.body.result, 'alice', '会话状态跨请求保持';
+};
+
+subtest '无效 Cookie 视为新会话' => {
+    my $res = do-req($app, 'GET', '/me', %('cookie' => 'firefly.sid=deadbeef'));
+    is $res.body.result, 'anonymous', '无用户';
+    ok sid($res).chars == 32, '重新下发 Cookie';
+};
+
+subtest '过期会话重新创建' => {
+    my $short = SessionStore.new(ttl => 0.2);
+    my $app2 = App.new;
+    $app2.intercept('Setup', session-middleware($short));
+    $app2.add('GET', '/me', -> $ctx { $ctx.text($ctx.attrs<session><user> // 'anonymous') });
+    $app2.add('POST', '/login', -> $ctx { $ctx.attrs<session><user> = 'bob'; $ctx.text('ok') });
+    $app2.compile;
+
+    my $r1 = do-req($app2, 'POST', '/login');
+    my $id = sid($r1);
+    ok $id.chars == 32, '拿到会话 id';
+    sleep 0.3;
+    my $r2 = do-req($app2, 'GET', '/me', %('cookie' => "firefly.sid=$id"));
+    is $r2.body.result, 'anonymous', '过期后状态丢失';
+    ok sid($r2).chars == 32, '重新下发 Cookie';
+};
+
+done-testing;

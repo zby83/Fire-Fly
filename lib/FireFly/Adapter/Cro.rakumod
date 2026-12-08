@@ -46,6 +46,10 @@ sub context-to-response(Context $ctx, Bool :$strip-body = False --> Cro::HTTP::R
     for %h.keys.sort -> $k {
         $res.append-header($k, %h{$k});
     }
+    # Set-Cookie 允许多条，逐条追加，不能走合并逻辑
+    for $ctx.set-cookies -> $c {
+        $res.append-header('set-cookie', $c);
+    }
 
     if !$strip-body && !$bodyless && $ctx.body.defined {
         given $ctx.body {

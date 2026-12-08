@@ -55,7 +55,7 @@ react { whenever signal(SIGINT) { $server.stop; done } }
 
 ## 示例
 
-仓库自带一个可直接运行的示例应用 [examples/MyApp.rakumod](examples/MyApp.rakumod)，演示路由、JSON、中间件、静态文件与指标端点：
+仓库自带一个可直接运行的示例应用 [examples/MyApp.rakumod](examples/MyApp.rakumod)，演示路由、JSON、表单、会话、中间件、静态文件与指标端点：
 
 ```powershell
 raku -Ilib -Iexamples bin\firefly --port=3000 MyApp
@@ -66,13 +66,22 @@ raku -Ilib -Iexamples bin\firefly --port=3000 MyApp
 | 路径 | 说明 |
 | --- | --- |
 | `GET /` | 示例首页 |
-| `GET /hello/firefly` | 路径参数（`alpha` 约束）与 JSON 响应 |
+| `GET /hello/firefly?greeting=hi` | 路径参数（`alpha` 约束）、查询参数与 JSON 响应 |
 | `GET /users/42` | 路径参数（`int` 约束） |
 | `POST /echo` | 回显请求体（受 `max-body-size` / `body-timeout` 保护） |
+| `POST /login` | 表单 `user=alice`，写入会话并下发 Cookie |
+| `GET /me` | 读取当前会话中的用户 |
 | `GET /static/index.html` | `examples/public` 下的静态文件，附带 `style.css` |
 | `GET /metrics` | Prometheus 文本格式指标 |
 
-访问日志由 CLI 默认开启，示例应用本身只注册了 CORS、压缩与指标中间件。
+会话流程：
+
+```powershell
+curl.exe -c cookies.txt -d "user=alice" http://127.0.0.1:3000/login
+curl.exe -b cookies.txt http://127.0.0.1:3000/me
+```
+
+访问日志由 CLI 默认开启，示例应用本身只注册了 CORS、会话、压缩与指标中间件。
 
 ## 核心 API
 
@@ -94,8 +103,19 @@ raku -Ilib -Iexamples bin\firefly --port=3000 MyApp
 
 - 请求：`method` / `path` / `original-target` / `request-body` / `body-text` / `json-body`。
 - 读取路径参数：`$ctx.params<id>`。
+- 查询参数：`$ctx.query`（Hash）与 `$ctx.query-param('q')`；自动做 URL 解码，重复键以最后一个为准。
+- 表单：`$ctx.form` / `$ctx.form-value('name')`，支持 `application/x-www-form-urlencoded` 与 `multipart/form-data` 文本字段；文件字段用 `$ctx.form-files`，值为 `%(filename, content-type, data => Blob)`。
+- Cookie：读取 `$ctx.cookie('sid')` / `$ctx.cookies`；写入用 `$ctx.set-cookie('sid', 'v', :max-age(3600), :secure)`，同一次响应可写多条。
 - 响应助手：`text` / `html` / `json` / `redirect` / `halt`。
 - 其它：`header` / `headers` / `set-params` / `attrs` / `status` / `body` / `content-type`。
+
+```raku
+$app.add('POST', '/upload', -> $ctx {
+    my Str $title = $ctx.form-value('title');
+    my $file = $ctx.form-files<file>;              # %(filename, content-type, data => Blob)
+    $ctx.json({ title => $title, size => $file<data>.bytes });
+});
+```
 
 ### 请求体保护（FireFly::Adapter::Cro）
 
@@ -299,6 +319,32 @@ $app.intercept('Features', compression(threshold => 2048, level => 9));
 - 跳过流式（SSE / WebSocket）、HEAD、204/206 与已带 `Content-Encoding` 的响应。
 - 使用 gzip 压缩，写入 `Content-Encoding: gzip` 与 `Vary: Accept-Encoding`。
 
+### 会话（FireFly::Session）
+
+进程内会话存储 + Cookie 中间件：
+
+```raku
+use FireFly::Session;
+
+my $store = SessionStore.new(ttl => 3600, max-sessions => 10000);
+
+$app.intercept('Setup', session-middleware($store, cookie-name => 'firefly.sid'));
+
+$app.add('POST', '/login', -> $ctx {
+    $ctx.attrs<session><user> = $ctx.form-value('user');
+    $ctx.text('ok')
+});
+
+$app.add('GET', '/me', -> $ctx {
+    $ctx.json({ user => $ctx.attrs<session><user> // Nil })
+});
+```
+
+- 新会话在响应时下发 `Set-Cookie`（`HttpOnly`、`SameSite=Lax`、`Path=/`、`Max-Age=ttl`），已有会话不重复下发。
+- `$ctx.attrs<session>` 是存储中的会话 Hash 引用，直接修改即持久化；`$ctx.attrs<session-id>` 为当前会话 id。
+- `SessionStore`：`create` / `has` / `get`（读取即续期）/ `drop` / `elems`；超过 `max-sessions` 时淘汰最早过期的会话。
+- 会话只存在当前进程内，多进程或重启后需要替换为共享存储（如 Redis）。
+
 ### CLI（bin/firefly）
 
 ```powershell
@@ -310,6 +356,11 @@ raku -Ilib -I. bin\firefly --host=127.0.0.1 --port=3000 MyApp
 - 默认启用访问日志，`--/log` 关闭。
 - `--drain-timeout`：收到 SIGINT/SIGTERM 后等待在途请求排空的上限（秒），默认 10。
 - 在途请求计数依赖应用支持 `intercept`；传入纯 Cro application 时只停止接收新连接，无法统计排空进度。
+- `--tls-cert` / `--tls-key`：同时提供证书与私钥 PEM 即启用 HTTPS：
+
+```powershell
+raku -Ilib -Iexamples bin\firefly --port=3443 --tls-cert=cert.pem --tls-key=key.pem MyApp
+```
 
 ## 基准（本机 MoarVM，oha 8s）
 
@@ -352,6 +403,8 @@ raku -Ilib t\09-websocket.rakutest
 raku -Ilib t\10-static.rakutest
 raku -Ilib t\11-cors.rakutest
 raku -Ilib t\12-compression.rakutest
+raku -Ilib t\13-context.rakutest
+raku -Ilib t\14-session.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：
@@ -367,4 +420,5 @@ CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-late
 - 无原生 gRPC / GraphQL / Protobuf 支持。
 - 路由器仅段匹配 + 约束白名单，不支持运行时正则。
 - WebSocket 为单条连接内的帧级收发，不含房间/广播模型；需要广播请自行维护会话集合并调用 `send`。
+- 会话存储在进程内存中，多进程/重启不共享；需要分布式会话请替换存储实现。
 - 单进程内未做多核调度，吞吐受 MoarVM/Cro 单实例限制。

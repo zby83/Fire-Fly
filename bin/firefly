@@ -12,6 +12,8 @@ sub MAIN(
     Int :$port = 3000,
     Bool :$log = True,          # 是否启用访问日志（应用需支持 intercept）
     Numeric :$drain-timeout = 10,   # 收到停止信号后等待在途请求排空的上限（秒）
+    Str :$tls-cert,             # 证书 PEM 路径，与 --tls-key 同时提供即启用 HTTPS
+    Str :$tls-key,              # 私钥 PEM 路径
 ) {
     my $app = load-app($module);
 
@@ -53,9 +55,17 @@ sub MAIN(
 
     my $application = $app.can('as-transform') ?? $app.as-transform !! $app;
 
-    my $server = Cro::HTTP::Server.new(:$host, :$port, :$application);
+    die "--tls-cert 与 --tls-key 必须同时提供\n"
+        if ($tls-cert.defined xor $tls-key.defined);
+    my %tls;
+    %tls<certificate-file> = $tls-cert with $tls-cert;
+    %tls<private-key-file> = $tls-key with $tls-key;
+
+    my $server = %tls
+        ?? Cro::HTTP::Server.new(:$host, :$port, :$application, :ssl(%tls))
+        !! Cro::HTTP::Server.new(:$host, :$port, :$application);
     $server.start;
-    say "listening on http://$host:$port";
+    say "listening on {%tls ?? 'https' !! 'http'}://$host:$port";
 
     # 优雅停机：先停止接收新连接，再等待在途请求完成，超时后退出
     my sub shutdown(--> Nil) {

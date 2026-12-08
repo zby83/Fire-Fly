@@ -1,0 +1,86 @@
+use Test;
+use lib 'lib';
+use Cro::HTTP::Request;
+use FireFly::App;
+
+my $app = App.new;
+$app.add('GET',  '/query',  -> $ctx { $ctx.json($ctx.query) });
+$app.add('POST', '/form',   -> $ctx { $ctx.json($ctx.form) });
+$app.add('POST', '/upload', -> $ctx {
+    my %files = $ctx.form-files.map({
+        .key => %( filename => .value<filename>, size => .value<data>.bytes )
+    }).Hash;
+    $ctx.json({ fields => $ctx.form, files => %files });
+});
+$app.add('GET', '/cookie', -> $ctx { $ctx.text($ctx.cookie('a') ~ '|' ~ $ctx.cookie('b')) });
+$app.add('GET', '/set-cookie', -> $ctx {
+    $ctx.set-cookie('a', '1');
+    $ctx.set-cookie('b', 'hello world', :max-age(60), :secure);
+    $ctx.text('ok')
+});
+$app.compile;
+
+sub do-req(Str $method, Str $target, %headers = {}, :$body) {
+    my $req = Cro::HTTP::Request.new(
+        method => $method, target => $target, http-version => '1.1'
+    );
+    $req.append-header($_, %headers{$_}) for %headers.keys;
+    $app.handle($req, |($body.defined ?? (:$body) !! ()))
+}
+
+subtest 'query 解析与 URL 解码' => {
+    my $res = do-req('GET', '/query?q=hello+world&tag=a%26b&empty');
+    is $res.status, 200, '200';
+    my %q = $res.body.result;
+    is %q<q>, 'hello world', '+ 解码为空格';
+    is %q<tag>, 'a&b', '%26 解码为 &';
+    is %q<empty>, '', '无值参数为空串';
+};
+
+subtest 'urlencoded 表单' => {
+    my $res = do-req('POST', '/form',
+        %('content-type' => 'application/x-www-form-urlencoded'),
+        body => 'name=张三&msg=hi+there&x=1'.encode('utf-8'),
+    );
+    is $res.status, 200, '200';
+    my %f = $res.body.result;
+    is %f<name>, '张三', 'UTF-8 解码';
+    is %f<msg>, 'hi there', '+ 解码为空格';
+    is %f<x>, '1', '普通字段';
+};
+
+subtest 'multipart 文本字段与文件' => {
+    my Str $b = 'FireFlyBoundary';
+    my Str $payload =
+        "--$b\r\n" ~
+        "Content-Disposition: form-data; name=\"title\"\r\n\r\n" ~
+        "中文标题\r\n" ~
+        "--$b\r\n" ~
+        "Content-Disposition: form-data; name=\"upload\"; filename=\"a.txt\"\r\n" ~
+        "Content-Type: text/plain\r\n\r\n" ~
+        "file-body\r\n" ~
+        "--$b--\r\n";
+    my $res = do-req('POST', '/upload',
+        %('content-type' => "multipart/form-data; boundary=$b"),
+        body => $payload.encode('utf-8'),
+    );
+    is $res.status, 200, '200';
+    my %r = $res.body.result;
+    is %r<fields><title>, '中文标题', '文本字段按 UTF-8 解码';
+    is %r<files><upload><filename>, 'a.txt', '文件名';
+    is %r<files><upload><size>, 9, '文件字节数';
+};
+
+subtest 'Cookie 解析' => {
+    my $res = do-req('GET', '/cookie', %('cookie' => 'a=1; b=hello%20world'));
+    is $res.body.result, '1|hello world', '分号分隔且做 URL 解码';
+};
+
+subtest '多条 Set-Cookie' => {
+    my $res = do-req('GET', '/set-cookie');
+    my Str $sc = $res.header('set-cookie') // '';
+    like $sc, /'a=1; Path=/; SameSite=Lax; HttpOnly'/, '默认属性';
+    like $sc, /'b=hello world; Path=/; Max-Age=60; SameSite=Lax; Secure; HttpOnly'/, '自定义属性';
+};
+
+done-testing;
