@@ -341,6 +341,26 @@ $app.add('GET', '/metrics', metrics-endpoint($registry));
 - `metrics-endpoint($registry)` 返回 `text/plain; version=0.0.4` 的 Prometheus 文本。
 - 手动埋点：`$registry.counter('jobs_total')` / `inc` / `gauge` / `set` / `histogram` / `observe`，均支持 `:标签` 命名参数。
 
+长连接内置指标（把同一个注册表传给对应组件即可）：
+
+```raku
+web-socket($ctx, &handler, metrics => $registry);                 # WS
+sse-response($ctx, $events, metrics => $registry);                # SSE
+SSEBroker.new(history => 128, metrics => $registry);              # SSE 流
+MCPHTTPTransport.new(:$rpc, metrics => $registry);                # MCP HTTP
+MCPWebSocketTransport.new(:$rpc, metrics => $registry);           # MCP WS
+```
+
+| 指标 | 类型 | 标签 | 说明 |
+| --- | --- | --- | --- |
+| `firefly_ws_connections` | gauge | - | 当前 WebSocket 连接数 |
+| `firefly_ws_messages_total` | counter | `direction=in/out` | WebSocket 收发消息数 |
+| `firefly_ws_rejected_total` | counter | `reason=handshake/version/origin` | 被拒绝的 WebSocket 握手数 |
+| `firefly_sse_connections` | gauge | - | 当前活跃 SSE 流数（流结束时回落） |
+| `firefly_mcp_sessions` | gauge | `transport=http/ws` | 当前 MCP 会话数 |
+| `firefly_mcp_messages_total` | counter | `transport` | MCP 消息数 |
+| `firefly_mcp_rejected_total` | counter | `transport`、`reason` | 被拒绝的 MCP 请求数 |
+
 ### 访问日志（FireFly::Middleware::AccessLog）
 
 ```raku
@@ -467,6 +487,93 @@ raku -Ilib -I. bin\firefly --host=127.0.0.1 --port=3000 MyApp
 raku -Ilib -Iexamples bin\firefly --port=3443 --tls-cert=cert.pem --tls-key=key.pem MyApp
 ```
 
+## 优雅停机（长时间连接）
+
+CLI 收到 `SIGINT` / `SIGTERM` 后按以下顺序停机：
+
+1. 运行所有停机钩子（`FireFly::Shutdown` 的 `run-shutdown-hooks`）。
+2. 广播结束所有 SSE 流（`stop-all-sse-streams`），`firefly_sse_connections` 回落。
+3. `Cro::HTTP::Server.stop` 停止接收新连接。
+4. 按 `--drain-timeout`（默认 10 秒）等待在途请求排空。
+
+长连接的关闭方式：
+
+- WebSocket：每个会话注册停机钩子，收到停机信号后以 `1001 Going Away` 主动关闭。
+- SSE：停机广播让所有 `sse-response` 流正常结束，客户端可按 `Last-Event-ID` 重连到新实例。
+- MCP Streamable HTTP 的 `GET` 推送流：会话注册停机钩子，停机时结束该 SSE 流；会话随后由客户端 `DELETE` 或超时清理。
+- MCP WebSocket 会话沿用 WebSocket 的关闭逻辑。
+
+可以自行注册钩子做资源清理：
+
+```raku
+use FireFly::Shutdown;
+
+my $hook = register-shutdown({ $pool.close; });
+unregister-shutdown($hook);      # 资源提前释放后注销
+run-shutdown-hooks();            # 手动触发（返回 Promise，可 await）
+shutdown-hook-count();           # 当前登记数
+```
+
+## 生产部署
+
+推荐拓扑：FireFly 只监听 `127.0.0.1`，由 nginx 终结 TLS 并反向代理（生成的 `deploy/` 目录已包含模板）。
+
+systemd 单元示例：
+
+```ini
+# /etc/systemd/system/myapp.service
+[Unit]
+Description=MyApp (FireFly)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/myapp
+ExecStart=/usr/local/bin/raku -Ilib bin/myapp --host=127.0.0.1 --port=3000
+Environment=RAKULIB=/opt/firefly/lib
+Restart=always
+RestartSec=2
+User=www-data
+
+[Install]
+WantedBy=multi-user.target
+```
+
+nginx 反向代理示例（SSE / WebSocket / MCP 需要关闭缓冲并放宽读取超时）：
+
+```nginx
+server {
+    listen 80;
+    server_name app.example.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+- 多进程共享端口：Cro 未暴露 `SO_REUSEPORT`，可在同一主机启动多个实例，由 nginx `upstream` 轮询；Windows 不支持 `SO_REUSEPORT`，只能用反向代理分流。
+- 会话与 WebSocket 连接都在单进程内存中，多实例前请先替换为共享存储 / 粘性会话。
+- 修改 `META6.json` 版本后，重新 `zef install .` 并用 `zef list --installed` 确认版本一致。
+
+## 安全提示
+
+- CLI 与示例默认绑定 `127.0.0.1`，不要直接暴露到公网；对外服务放在 nginx 等反向代理之后。
+- 反向代理头部（`X-Forwarded-For` / `X-Forwarded-Proto` / `Forwarded`）默认不被信任：FireFly 不会据此改写客户端地址或协议。若需要，请在网关层清洗这些头，或只在受信代理后使用。
+- WebSocket 与 MCP 的 `Origin` 白名单默认关闭，浏览器场景建议显式配置 `origin-whitelist`。
+- DNS rebinding：应用若监听在 `0.0.0.0` 且无 Origin 校验，局域网内的恶意页面可能借浏览器访问服务。生产环境保持回环监听、配置反向代理与 Origin 白名单。
+- `max-body-size` / `body-timeout` / `request-timeout` 建议按业务设置，避免慢速与超大请求耗尽资源。
+- MCP `max-sessions` 可限制单实例并发会话数，超限在握手前返回 503。
+
 ## 基准（本机 MoarVM，oha 8s）
 
 复现脚本：[bench/server.raku](bench/server.raku) 监听 `127.0.0.1:8099`，路由与中间件与表中场景一致：
@@ -485,15 +592,37 @@ oha -z 8s -c 20 http://127.0.0.1:8099/users/42
 
 Cro::HTTP::Router 对照实现见 [bench/cro-baseline.raku](bench/cro-baseline.raku)，启动方式相同，端口为 8098。
 
-| 场景 | FireFly | Cro::HTTP::Router 原生 |
+| 场景 | FireFly（rps / 平均 / p99） | Cro::HTTP::Router 原生（rps / 平均 / p99） |
 | --- | --- | --- |
-| `GET /`（c=20） | 1882 rps / 10.61ms | 2423 rps / 8.25ms |
-| `GET /json` | 1866 rps / 10.71ms | 2484 rps / 8.05ms |
-| `GET /users/{id:int}` | 1917 rps / 10.43ms | 2334 rps / 8.56ms |
+| `GET /`（c=20） | 3380 / 5.91ms / 68.81ms | 2012 / 9.90ms / 76.51ms |
+| `GET /json` | 3200 / 6.25ms / 69.33ms | 2195 / 9.11ms / 68.22ms |
+| `GET /users/{id:int}` | 3200 / 6.24ms / 75.40ms | 2127 / 9.40ms / 69.67ms |
 
-结论：FireFly 吞吐约为 Cro::HTTP::Router 原生实现的 75%~82%，差额主要来自每请求的上下文组装、路由与中间件链；本次测量 Cro/MoarVM 单机上限约 2.4k rps（2026-12-08，Windows + Rakudo/MoarVM）。与 0.3.x 时期的旧数据相比绝对吞吐下降，同期 Cro 基线也下降约 10%，建议以本机实际复现结果为准。
+测量条件：Rakudo/MoarVM、Windows、oha 1.17、`-z 8s -c 20`，每个端点先预热 3 秒（2026-12-08）。
 
-`request-timeout` 默认关闭，以上数据未开启；开启（30 秒）后每请求增加一个工作线程与定时器，同一脚本 `GET /` 实测约 1608 rps（关闭时 1935 rps）。
+结论：
+
+- 本机单实例约 3.2k~3.4k rps，p99 均在 80ms 以内；同机 Cro::HTTP::Router 原生对照约 2.0k~2.2k rps。
+- FireFly 未比原生 Router 慢：路由为段匹配线性查找，中间件链只有两条，开销低于 Cro Router 的 DSL 匹配与 `content` 构造；两组数据的绝对吞吐都以 MoarVM 单实例上限为准，跨机器不可比。
+- 一版本内的回归请固定同一台机器、同一 `oha` 参数，并保留 3 秒预热，否则首轮冷启动会把 `GET /` 拉低约 30%。
+- ROADMAP 的性能目标（目标 RPS 与 p99 阈值）**待用户拍板**；确定后在此处补充“目标 / 实测 / 是否达标”一行，建议同时给出并发档位（如 c=20 / c=100）。
+
+`request-timeout` 默认关闭，以上数据未开启；开启（30 秒）后每请求增加一个工作线程与定时器，本机 `GET /` 实测约 15% 吞吐损失，需要防慢处理器拖垮服务时再打开。
+
+## 长稳测试
+
+[bench/soak.raku](bench/soak.raku) 在同一个进程里起一个 FireFly 服务，并并发跑三类长连接客户端，用来观察持续收发、断线重连与指标回落：
+
+```powershell
+raku -Ilib bench\soak.raku --duration=60 --ws-clients=4 --sse-clients=2 --mcp-clients=2 --port=8199
+```
+
+- WebSocket：每个连接回显收发约 3 秒后主动断开并重连。
+- SSE：订阅 `soak` 主题，约 3 秒断开并用 `Last-Event-ID` 重连，统计事件 id 缺口。
+- MCP：`initialize` → `tools/call` 回显 → 打开 GET 推送流 → `DELETE` → 重连。
+- 服务端每 0.2 秒向 `soak` 主题发布事件；`--interval` 是 WS 客户端的发送间隔（默认 0.2 秒）。
+- 结束时打印各项客户端统计与 `$registry.render` 的服务端指标快照。
+- 验收标准：三类客户端错误数为 0、SSE 缺口为 0、结束时 `firefly_ws_connections` / `firefly_sse_connections` / `firefly_mcp_sessions` 均为 0。
 
 ## 测试
 
@@ -521,6 +650,8 @@ raku -Ilib t\20-ws-security.rakutest
 raku -Ilib t\21-jsonrpc-conformance.rakutest
 raku -Ilib t\22-mcp-http-conformance.rakutest
 raku -Ilib t\23-generate.rakutest
+raku -Ilib t\24-longlived.rakutest
+raku -Ilib t\25-http-body.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：

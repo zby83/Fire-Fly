@@ -3,6 +3,8 @@ unit module FireFly::CLI;
 use Cro::HTTP::Server;
 use FireFly::KeepAlive;
 use FireFly::Middleware::AccessLog;
+use FireFly::Shutdown;
+use FireFly::SSE;
 
 # 启动一个导出 sub app 的 FireFly 应用模块。
 # bin/firefly 与生成项目里的 bin/<app> 共用这段逻辑。
@@ -73,14 +75,17 @@ sub run-app(
     $server.start;
     say "listening on {%tls ?? 'https' !! 'http'}://$host:$port";
 
-    # 优雅停机：先停止接收新连接，再等待在途请求完成，超时后退出
+    # 优雅停机：主动关闭长连接（WebSocket / MCP 流 / SSE），停止接收新连接，
+    # 再等待在途请求完成，超时后退出。长连接不关闭时 server.stop 可能一直等不到连接结束。
     my sub shutdown(--> Nil) {
         my $t0 = now;
         say "shutting down, draining up to {$drain-timeout}s";
+        my $closing = run-shutdown-hooks();
+        stop-all-sse-streams();
         $server.stop;
-        if $inflight > 0 {
-            await Promise.anyof($idle, Promise.in($drain-timeout));
-        }
+        my @waits = $closing, Promise.in($drain-timeout);
+        @waits.push: $idle if $inflight > 0;
+        await Promise.anyof(|@waits);
         my $spent = ((now - $t0) * 10).round / 10;
         if $inflight <= 0 {
             say "stopped in {$spent}s";

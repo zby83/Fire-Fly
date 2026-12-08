@@ -1,6 +1,6 @@
 # FireFly Roadmap
 
-基线：v0.11.0。目标：在 v1.0 API 冻结前补齐协议一致性、安全边界、项目脚手架与生产化验证。
+基线：v0.12.0。目标：在 v1.0 API 冻结前补齐协议一致性、安全边界、项目脚手架与生产化验证。
 范围依据：[开发文档](../Raku-WebFramework-可行性分析.md) 的 M0～M5 与风险登记册。
 
 ## 一、对照开发文档的完成情况
@@ -11,9 +11,9 @@
 | M2 适配 + HTTP 完整度 | 已完成 | transform、body 上限与读超时、整体超时、静态文件与 Range、CORS、gzip、SSE、优雅停机、keep-alive、TLS | 0.2.0～0.6.0 |
 | M3 WebSocket | 已完成 | 握手校验、会话、心跳、背压；示例广播与浏览器演示页 | 0.2.0 / 0.7.0 |
 | M4 JSON-RPC + MCP | 已完成 | 批量 / 通知 / 错误码、MCP 工具资源提示词、Streamable HTTP、WebSocket 传输、WS Origin 校验与安全边界、JSON-RPC / MCP HTTP 协议一致性 | 0.2.0～0.10.0 |
-| M5 工程化 | 部分完成 | 示例应用、CI 双平台、bench 脚本、README、`firefly new` 项目生成器与部署模板 | 0.3.0～0.11.0 |
+| M5 工程化 | 已完成 | 示例应用、CI 双平台、bench / soak 脚本、README、`firefly new` 项目生成器与部署模板、发布文档 | 0.3.0～0.12.0 |
 
-协议一致性测试已在 0.10.0 完成（`t/21`、`t/22`）；Origin 校验与 WebSocket 安全边界在 0.9.0 完成；项目生成器与部署模板在 0.11.0 完成（`firefly new`、`t/23`）。
+协议一致性测试已在 0.10.0 完成（`t/21`、`t/22`）；Origin 校验与 WebSocket 安全边界在 0.9.0 完成；项目生成器与部署模板在 0.11.0 完成（`firefly new`、`t/23`）；生产化与发布准备在 0.12.0 完成（长连接指标与优雅停机、`t/24`、`t/25`、`bench/soak.raku`、`CHANGELOG.md`、`docs/RELEASE.md`）。
 
 ## 二、下一步优先级
 
@@ -32,19 +32,19 @@
 - MCP WS 会话数上限：`max-sessions`，超限握手前返回 503。
 - 待补：文档明确默认绑定 `127.0.0.1`、反向代理下的头部信任边界、DNS rebinding 提示。
 
-### P1 生产化
+### P1 生产化（0.12.0 已完成）
 
 - 指标补齐：WS / MCP 连接数、消息数、拒绝数；SSE 订阅数。
-- 优雅停机覆盖长连接：主动关闭 WS / SSE 会话并等待排空。
-- 基准结论落表：M0 Go/No-Go 判据（目标 RPS 与 p99 需先确定）。
-- 部署样例：Linux + nginx + systemd，多进程共享端口的说明（Windows 不支持 SO_REUSEPORT）。
-- 长稳脚本：WS 广播、SSE 订阅、MCP 会话的持续收发与断连重连。
+- 优雅停机覆盖长连接：主动关闭 WS / SSE 会话并等待排空（`FireFly::Shutdown`、WS 1001、SSE 广播结束、MCP GET 流结束）。
+- 基准结论落表：README 已有 FireFly 与 Cro 对照（本机约 3.2k~3.4k rps，p99 < 80ms）；目标 RPS 与 p99 仍待拍板。
+- 部署样例：Linux + nginx + systemd，多进程共享端口的说明（Windows 不支持 SO_REUSEPORT）——见 README「生产部署」。
+- 长稳脚本：`bench/soak.raku` 覆盖 WS 广播、SSE 订阅与 `Last-Event-ID` 续传、MCP 会话的持续收发与断连重连。
 
-### P1 工程化收尾
+### P1 工程化收尾（0.12.0 已完成）
 
 - `CHANGELOG.md`：按版本汇总变更。
-- 发布流程：`zef install` 实际安装验证、标签与 META6 版本一致性检查。
-- API 冻结评审：对照 SemVer 列出 v1.0 承诺面与不允许的破坏性变更。
+- 发布流程：`zef install` 实际安装验证、标签与 META6 版本一致性检查——见 `docs/RELEASE.md`。
+- API 冻结评审：对照 SemVer 列出 v1.0 承诺面与不允许的破坏性变更——见 `docs/RELEASE.md` 第 5 节。
 
 ### P2 延后（v1.1+，按需）
 
@@ -59,13 +59,13 @@
 | v0.9.0 | WebSocket Origin 校验 + 安全边界 | `t/20-ws-security`；`origin-whitelist`、`max-message-size`、1002/1009 关闭、MCP `max-sessions`；README / 开发文档同步 |
 | v0.10.0 | 已完成：协议一致性 | `t/21` JSON-RPC 官方向量、`t/22` MCP Streamable HTTP 规范清单；HTTP 增加 Origin 校验、版本头、SSE 事件 id/续传、`allow-delete` / 405、严格 Content-Type |
 | v0.11.0 | 已完成：项目脚手架与部署模板 | `firefly new` 生成标准项目（应用模块、启动脚本、静态页、自有测试、README、.gitignore、systemd / nginx 样例）；`t/23-generate` 覆盖生成、校验、`--force` 与生成物编译 |
-| v0.12.0 | 生产化与发布准备 | 指标补齐、长稳脚本、基准结论表；`CHANGELOG.md`、`zef install` 验证、API 冻结评审清单 |
+| v0.12.0 | 已完成：生产化与发布准备 | 长连接指标与优雅停机、`t/24` / `t/25`、`bench/soak.raku`、基准结论表、`CHANGELOG.md`、`docs/RELEASE.md`（含 `zef install` 验证与 API 冻结清单） |
 | v1.0.0 | API 冻结 | SemVer 1.0 兼容承诺，冻结清单全部通过 |
 | v1.1.0 | 可选协议 | gRPC-Web / GraphQL 适配（按实际需求触发） |
 
 ## 四、需要拍板的决策
 
-1. **性能目标**：单进程 RPS 与 p99 的具体数值，决定 M0 的 Go/No-Go 判定。
-2. **部署平台**：是否锁定 Linux + nginx（Windows 无 SO_REUSEPORT）。
-3. **API 冻结**：v1.0 的时间点，以及是否允许在此之前做破坏性变更。
+1. **性能目标**：单进程 RPS 与 p99 的具体数值，决定 M0 的 Go/No-Go 判定。当前实测参考（Windows + Rakudo/MoarVM，oha `-z 8s -c 20`）：`GET /` 3380 rps / p99 68.81ms，`GET /json` 3200 / 69.33ms，`GET /users/{id:int}` 3200 / 75.40ms；Cro::HTTP::Router 原生对照为 2012~2195 rps。**目标值待拍板**，确定后在 README 基准表补充“目标 / 实测 / 是否达标”并要求给出并发档位。
+2. **部署平台**：是否锁定 Linux + nginx（Windows 无 SO_REUSEPORT）；当前样例按 Linux + nginx + systemd 提供，Windows 仅支持反向代理分流。
+3. **API 冻结**：v1.0 的时间点，以及是否允许在此之前做破坏性变更；冻结范围见 `docs/RELEASE.md` 第 5 节。
 4. **Origin 默认策略**：已确定默认关闭（不配置即不校验，兼容优先）；如需更严格可按路由开启白名单。

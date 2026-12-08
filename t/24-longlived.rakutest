@@ -1,0 +1,226 @@
+use Test;
+use lib 'lib';
+
+use Cro::HTTP::Client;
+use Cro::HTTP::Header;
+use Cro::HTTP::Server;
+use Cro::WebSocket::Client;
+use Cro::HTTP::Request;
+use JSON::Fast;
+use FireFly::App;
+use FireFly::Context;
+use FireFly::Status;
+use FireFly::Metrics;
+use FireFly::Shutdown;
+use FireFly::SSE;
+use FireFly::WebSocket;
+use FireFly::RPC::JSONRPC;
+use FireFly::MCP;
+
+# 长连接指标与优雅停机：WS 连接 / 消息 / 拒绝数、SSE 活跃流数、
+# MCP 会话与拒绝数、停机钩子主动关闭 WebSocket 与 MCP / SSE 流。
+
+sub wait-until(&cond, Numeric $timeout = 5 --> Bool) {
+    my $end = now + $timeout;
+    until cond() || now > $end { sleep 0.02 }
+    cond()
+}
+
+subtest '停机钩子登记、执行与注销' => {
+    my $before = shutdown-hook-count();
+    my $ran = 0;
+    my $a = register-shutdown({ $ran++ });
+    my $b = register-shutdown({ $ran++; Promise.in(0.01) });
+    is shutdown-hook-count(), $before + 2, '登记两个钩子';
+    await run-shutdown-hooks();
+    is $ran, 2, '钩子全部执行（返回 Promise 的也会等待）';
+    is shutdown-hook-count(), 0, '执行后清空，避免重复触发';
+
+    my $dropped = 0;
+    my $c = register-shutdown({ $dropped++ });
+    unregister-shutdown($c);
+    await run-shutdown-hooks();
+    is $dropped, 0, '已注销的钩子不再执行';
+};
+
+# ---- WebSocket 指标与停机 ----
+
+my $port = 19500 + (^500).pick;
+my $reg = MetricsRegistry.new;
+
+my $app = App.new;
+$app.add('GET', '/ws', -> $ctx {
+    web-socket($ctx, -> $s {
+        $s.messages.tap: -> $m { $s.send($m ~~ Str ?? "echo: $m" !! $m) }
+    }, metrics => $reg);
+});
+$app.add('GET', '/guard', -> $ctx {
+    web-socket($ctx, -> $s {
+        $s.messages.tap: -> $m { $s.send($m ~~ Str ?? "echo: $m" !! $m) }
+    }, origin-whitelist => ['https://ok.example'], metrics => $reg);
+});
+
+my $server = Cro::HTTP::Server.new(
+    host        => '127.0.0.1',
+    :$port,
+    application => $app.as-transform,
+);
+$server.start;
+
+sub ws-connect(Str $path, Str :$origin, :$timeout = 5 --> Any) {
+    my @headers;
+    @headers.push: Cro::HTTP::Header.new(name => 'Origin', value => $origin) with $origin;
+    my $p = Cro::WebSocket::Client.new(
+        uri     => "ws://127.0.0.1:$port$path",
+        headers => @headers,
+    ).connect;
+    try {
+        await Promise.anyof($p, Promise.in($timeout));
+        CATCH { default { return Nil } }
+    }
+    return Nil unless $p.status ~~ Kept;
+    my $conn = $p.result;
+    $conn.defined ?? $conn !! Nil;
+}
+
+sub inbox-of($conn --> Channel) {
+    my $inbox = Channel.new;
+    $conn.messages.tap: -> $m {
+        my $blob = await $m.body-blob;
+        $inbox.send: $m.is-text ?? $blob.decode('utf-8') !! $blob;
+    };
+    $inbox
+}
+
+sub recv-text($inbox, :$timeout = 5 --> Any) {
+    my $p = start { $inbox.receive };
+    await Promise.anyof($p, Promise.in($timeout));
+    $p.status ~~ Kept ?? $p.result !! Nil
+}
+
+subtest 'WebSocket 连接与消息指标' => {
+    my $conn = ws-connect('/ws');
+    ok $conn, '连接成功';
+
+    my $inbox = inbox-of($conn);
+    $conn.send('hi');
+    is recv-text($inbox), 'echo: hi', '回显正常';
+
+    ok wait-until({ $reg.render.contains('firefly_ws_connections 1') }), '活跃连接数 1';
+    like $reg.render, /'firefly_ws_messages_total{direction="in"} 1'/, '入站消息计数';
+    like $reg.render, /'firefly_ws_messages_total{direction="out"} 1'/, '出站消息计数';
+
+    $conn.close;
+    ok wait-until({ $reg.render.contains('firefly_ws_connections 0') }), '断开后连接数归零';
+};
+
+subtest 'WebSocket 拒绝指标' => {
+    my $bad = ws-connect('/guard', origin => 'https://bad.example');
+    ok !$bad.defined, '非法 Origin 被拒绝';
+    like $reg.render, /'firefly_ws_rejected_total{reason="origin"} 1'/, '拒绝原因已计数';
+};
+
+subtest '停机钩子主动关闭 WebSocket' => {
+    my $conn = ws-connect('/ws');
+    ok $conn, '连接成功';
+    ok wait-until({ $reg.render.contains('firefly_ws_connections 1') }), '连接已计入';
+
+    await run-shutdown-hooks();
+    ok wait-until({ $reg.render.contains('firefly_ws_connections 0') }), '停机后连接数归零';
+    is shutdown-hook-count(), 0, '会话关闭后钩子已注销';
+
+    try { $conn.close };
+};
+
+$server.stop;
+
+# ---- SSE 指标与停机 ----
+
+subtest 'SSE 活跃流指标与停机广播' => {
+    my $sreg = MetricsRegistry.new;
+    my $ctx = Context.new;
+    my $events = Supply.interval(0.05).map(*.Str);
+
+    is sse-response($ctx, $events, metrics => $sreg), Continue, '返回 Continue';
+    like $sreg.render, /'firefly_sse_connections 1'/, '活跃流计数 1';
+
+    my $closed = Promise.new;
+    $ctx.body.tap: -> $v { }, done => { $closed.keep }, quit => { $closed.keep };
+
+    stop-all-sse-streams();
+    await Promise.anyof($closed, Promise.in(3));
+    ok $closed.status ~~ Kept, '停机广播后流结束';
+    ok wait-until({ $sreg.render.contains('firefly_sse_connections 0') }), '流结束后计数归零';
+};
+
+# ---- MCP HTTP 指标与流停机 ----
+
+my $BOTH = 'application/json, text/event-stream';
+my $INIT = q|{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}|;
+
+my $mreg = MetricsRegistry.new;
+my $mrpc = JSONRPC.new;
+my $mcp = MCP.new(name => 'metrics-mcp', version => '1.0.0');
+$mcp.install($mrpc);
+my $transport = MCPHTTPTransport.new(rpc => $mrpc, keepalive => 0, metrics => $mreg);
+my $mapp = App.new;
+$transport.install($mapp);
+
+sub mcp-req(Str $method, %headers = {}) {
+    my $req = Cro::HTTP::Request.new(method => $method, target => '/mcp', http-version => '1.1');
+    for %headers.pairs -> $p {
+        $req.append-header($p.key, $p.value) if $p.value.defined;
+    }
+    $req
+}
+
+sub send-req($a, Str $method, %headers = {}, Str :$body = '') {
+    my $req = mcp-req($method, %headers);
+    $body.chars ?? $a.handle($req, body => $body.encode) !! $a.handle($req)
+}
+
+sub new-session(--> Str) {
+    my $res = send-req($mapp, 'POST',
+        %(accept => $BOTH, 'content-type' => 'application/json'), :body($INIT));
+    $res.header('mcp-session-id').defined ?? $res.header('mcp-session-id') !! Str
+}
+
+subtest 'MCP 会话与消息指标' => {
+    my $sid = new-session();
+    ok $sid.chars > 0, '建立会话';
+    like $mreg.render, /'firefly_mcp_sessions{transport="http"} 1'/, '会话计数 1';
+    like $mreg.render, /'firefly_mcp_messages_total{transport="http"} 1'/, '消息计数 1';
+
+    my $res = send-req($mapp, 'GET', %(accept => 'text/event-stream'));
+    is $res.status, 400, 'GET 缺少会话返回 400';
+    like $mreg.render, /'firefly_mcp_rejected_total{reason="missing-session",transport="http"} 1'/,
+        '拒绝原因已计数';
+
+    $res = send-req($mapp, 'DELETE', %('mcp-session-id' => $sid));
+    is $res.status, 204, 'DELETE 结束会话';
+    like $mreg.render, /'firefly_mcp_sessions{transport="http"} 0'/, '会话计数归零';
+};
+
+subtest '停机钩子关闭 MCP 流' => {
+    my $sid = new-session();
+    my $req = mcp-req('GET', %(
+        accept => 'text/event-stream',
+        'mcp-session-id' => $sid,
+    ));
+    my $ctx = Context.new(
+        request => $req, method => 'GET', path => '/mcp', request-body => Blob.new,
+    );
+    is $transport.get($ctx), Continue, 'GET 建立 SSE 流';
+    ok $ctx.body ~~ Supply, '流式 body';
+
+    my $closed = Promise.new;
+    $ctx.body.tap: -> $v { }, done => { $closed.keep }, quit => { $closed.keep };
+    ok shutdown-hook-count() > 0, '流已登记停机钩子';
+
+    await run-shutdown-hooks();
+    await Promise.anyof($closed, Promise.in(3));
+    ok $closed.status ~~ Kept, '停机后 MCP 流结束';
+    is shutdown-hook-count(), 0, '流结束后钩子已注销';
+};
+
+done-testing;

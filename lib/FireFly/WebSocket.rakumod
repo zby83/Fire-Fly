@@ -11,6 +11,8 @@ use Cro::WebSocket::MessageParser;
 use Cro::WebSocket::MessageSerializer;
 use FireFly::Context;
 use FireFly::Status;
+use FireFly::Metrics;
+use FireFly::Shutdown;
 use Base64;
 use Digest::SHA1::Native;
 
@@ -50,6 +52,8 @@ class WebSocketSession is export {
     has Supply $.messages;
     has Numeric $.heartbeat = 0;
     has Bool $.closed = False;
+    # 可选指标注册表：记录出站消息数
+    has MetricsRegistry $.metrics;
 
     has Channel $!out;
     has Supply $!outgoing;
@@ -57,8 +61,9 @@ class WebSocketSession is export {
     has Promise $!close-promise .= new;
 
     submethod BUILD(:$!messages, Numeric :$heartbeat = 0, Int :$send-buffer = 32,
-                    Promise :$on-close) {
+                    Promise :$on-close, MetricsRegistry :$metrics) {
         $!heartbeat = $heartbeat;
+        $!metrics = $metrics;
         $!out = Channel.new(capacity => $send-buffer);
         $!outgoing = $!out.Supply;
         start { self!watch-close($on-close) }
@@ -72,11 +77,17 @@ class WebSocketSession is export {
     method closed-promise(--> Promise) { $!close-promise }
 
     multi method send(Str:D $text --> Nil) {
+        self!count-message;
         self!emit(Cro::WebSocket::Message.new($text));
     }
 
     multi method send(Blob:D $data --> Nil) {
+        self!count-message;
         self!emit(Cro::WebSocket::Message.new($data));
+    }
+
+    method !count-message(--> Nil) {
+        $!metrics.inc('firefly_ws_messages_total', direction => 'out') with $!metrics;
     }
 
     # 主动发送一个 Ping 控制帧；对端应回 Pong
@@ -151,18 +162,28 @@ class WebSocketSession is export {
 # 返回 FireFly::Status，可直接作为处理器返回值。
 #   :@origin-whitelist   非空时校验 Origin，不匹配返回 403（未携带 Origin 的客户端放行）
 #   :$max-message-size   单个入站消息字节上限，0 表示不限制；超限以 1009 关闭连接
+#   :$metrics            可选 MetricsRegistry，记录连接数 / 出入站消息数 / 拒绝数
 sub web-socket(Context $ctx, &handler, Numeric :$heartbeat = 0,
                Int :$send-buffer = 32, :@origin-whitelist,
-               Int :$max-message-size = 0 --> Status) is export {
+               Int :$max-message-size = 0,
+               MetricsRegistry :$metrics --> Status) is export {
     my $req = $ctx.request;
     die 'web-socket requires a Cro::HTTP::Request' without $req;
 
+    if $metrics.defined {
+        $metrics.gauge('firefly_ws_connections', help => 'Active WebSocket connections');
+        $metrics.counter('firefly_ws_messages_total', help => 'WebSocket messages by direction');
+        $metrics.counter('firefly_ws_rejected_total', help => 'Rejected WebSocket handshakes by reason');
+    }
+
     given handshake-status($req) {
         when 400 {
+            $metrics.inc('firefly_ws_rejected_total', reason => 'handshake') with $metrics;
             $ctx.text('Bad Request', :status(400));
             return Stop;
         }
         when 426 {
+            $metrics.inc('firefly_ws_rejected_total', reason => 'version') with $metrics;
             $ctx.header('sec-websocket-version', '13');
             $ctx.text('Upgrade Required', :status(426));
             return Stop;
@@ -170,6 +191,7 @@ sub web-socket(Context $ctx, &handler, Numeric :$heartbeat = 0,
     }
 
     unless origin-allowed($req, @origin-whitelist) {
+        $metrics.inc('firefly_ws_rejected_total', reason => 'origin') with $metrics;
         $ctx.text('Forbidden', :status(403));
         return Stop;
     }
@@ -195,13 +217,24 @@ sub web-socket(Context $ctx, &handler, Numeric :$heartbeat = 0,
                         try $session.close(1009, reason => 'message too big');
                         done;
                     }
+                    $metrics.inc('firefly_ws_messages_total', direction => 'in') with $metrics;
                     emit $m.is-text ?? $blob.decode('utf-8') !! $blob;
                 }
             },
             :$heartbeat,
             :$send-buffer,
             :$on-close,
+            :$metrics,
         );
+
+        # 停机时主动关闭本连接；会话结束后注销钩子并回落在途连接数
+        my $hook = register-shutdown({ $session.close(1001, reason => 'server shutdown') });
+        $metrics.inc('firefly_ws_connections') with $metrics;
+        start {
+            await $session.closed-promise;
+            unregister-shutdown($hook);
+            $metrics.dec('firefly_ws_connections') with $metrics;
+        }
 
         try {
             &handler($session);

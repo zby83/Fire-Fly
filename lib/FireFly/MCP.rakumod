@@ -3,6 +3,8 @@ unit module FireFly::MCP;
 use JSON::Fast;
 use FireFly::Status;
 use FireFly::Context;
+use FireFly::Metrics;
+use FireFly::Shutdown;
 use FireFly::RPC::JSONRPC;
 use FireFly::WebSocket;
 
@@ -185,11 +187,31 @@ class MCPHTTPTransport is export {
     has Bool $.allow-delete = True;
     # 每个会话保留的 SSE 历史事件数，用于 Last-Event-ID 续传；0 表示不保留
     has Int $.history = 128;
+    # 可选指标注册表：会话数、消息数、拒绝数
+    has MetricsRegistry $.metrics;
 
     my @PROTOCOL = <2025-06-18 2025-03-26 2024-11-05>;
 
     has %.sessions;
     has Lock $!lock .= new;
+
+    # 幂等声明本传输层指标
+    method !setup-metrics(--> Nil) {
+        return without $!metrics;
+        $!metrics.gauge('firefly_mcp_sessions', help => 'Active MCP sessions by transport');
+        $!metrics.counter('firefly_mcp_messages_total', help => 'MCP messages by transport');
+        $!metrics.counter('firefly_mcp_rejected_total', help => 'Rejected MCP requests by transport and reason');
+    }
+
+    method !count-message(Int $n = 1 --> Nil) {
+        $!metrics.inc('firefly_mcp_messages_total', transport => 'http', by => $n) with $!metrics;
+    }
+
+    # 统一记录拒绝原因并返回错误响应
+    method !reject(Context $ctx, Int $status, Str $reason, Str $message --> Status) {
+        $!metrics.inc('firefly_mcp_rejected_total', transport => 'http', reason => $reason) with $!metrics;
+        $ctx.halt(:status($status), :msg($message))
+    }
 
     # 挂到 FireFly::App 上
     method install($app --> Nil) {
@@ -230,21 +252,23 @@ class MCPHTTPTransport is export {
     }
 
     method post(Context $ctx --> Status) {
-        return $ctx.halt(:status(403), :msg('Forbidden'))
+        self!setup-metrics;
+        return self!reject($ctx, 403, 'origin', 'Forbidden')
             unless self!origin-ok($ctx);
-        return $ctx.halt(:status(400), :msg('Unsupported protocol version'))
+        return self!reject($ctx, 400, 'protocol-version', 'Unsupported protocol version')
             unless self!version-ok($ctx);
-        return $ctx.halt(:status(406), :msg('Not Acceptable'))
+        return self!reject($ctx, 406, 'accept', 'Not Acceptable')
             unless self!accepts(self!header($ctx, 'accept'), 'application/json')
                 && self!accepts(self!header($ctx, 'accept'), 'text/event-stream');
 
         my $ct = self!header($ctx, 'content-type');
         my $media = ($ct.defined && $ct.chars) ?? $ct.split(';')[0].trim.lc !! '';
-        return $ctx.halt(:status(415), :msg('Unsupported Media Type'))
+        return self!reject($ctx, 415, 'content-type', 'Unsupported Media Type')
             unless $media eq 'application/json';
 
         my $parsed;
         my $ok = try { $parsed = from-json($ctx.body-text); True } // False;
+        self!count-message($ok && $parsed ~~ Positional ?? $parsed.elems !! 1);
 
         my $sid = self!header($ctx, 'mcp-session-id');
 
@@ -254,9 +278,9 @@ class MCPHTTPTransport is export {
             $ctx.header('mcp-session-id', $sid);
         }
         elsif $!require-session {
-            return $ctx.halt(:status(400), :msg('Missing Mcp-Session-Id'))
+            return self!reject($ctx, 400, 'missing-session', 'Missing Mcp-Session-Id')
                 unless $sid.defined && $sid.chars;
-            return $ctx.halt(:status(404), :msg('Session not found'))
+            return self!reject($ctx, 404, 'unknown-session', 'Session not found')
                 unless $!lock.protect: { %.sessions{$sid}:exists };
         }
 
@@ -266,19 +290,20 @@ class MCPHTTPTransport is export {
     }
 
     method get(Context $ctx --> Status) {
-        return $ctx.halt(:status(403), :msg('Forbidden'))
+        self!setup-metrics;
+        return self!reject($ctx, 403, 'origin', 'Forbidden')
             unless self!origin-ok($ctx);
-        return $ctx.halt(:status(400), :msg('Unsupported protocol version'))
+        return self!reject($ctx, 400, 'protocol-version', 'Unsupported protocol version')
             unless self!version-ok($ctx);
-        return $ctx.halt(:status(406), :msg('Not Acceptable'))
+        return self!reject($ctx, 406, 'accept', 'Not Acceptable')
             unless self!accepts(self!header($ctx, 'accept'), 'text/event-stream');
 
         my $sid = self!header($ctx, 'mcp-session-id');
-        return $ctx.halt(:status(400), :msg('Missing Mcp-Session-Id'))
+        return self!reject($ctx, 400, 'missing-session', 'Missing Mcp-Session-Id')
             unless $sid.defined && $sid.chars;
 
         my %s = $!lock.protect: { %.sessions{$sid} // %() };
-        return $ctx.halt(:status(404), :msg('Session not found')) unless %s.elems;
+        return self!reject($ctx, 404, 'unknown-session', 'Session not found') unless %s.elems;
 
         $ctx.status = 200;
         $ctx.content-type = 'text/event-stream; charset=utf-8';
@@ -306,8 +331,24 @@ class MCPHTTPTransport is export {
             }
         }
 
+        # 停机、DELETE、客户端断开都收敛到 finish：注销钩子并用 $end 显式 done，
+        # 避免 keepalive 的 whenever 让 supply 永不完成。
+        my $end = Supplier.new;
+        my Bool $finished = False;
+        my $hook;
+        my &detach = -> { unregister-shutdown($hook) with $hook };
+        my &finish = -> {
+            return if $finished;
+            $finished = True;
+            detach();
+            $end.emit(True);
+        };
+
+        $hook = register-shutdown({ try $stop.keep });
+        $stop.then({ finish() });
+
         $ctx.body = supply {
-            whenever $stop { done }
+            whenever $end.Supply { done }
             for @replay -> $text { emit $text.encode }
             if $ka > 0 {
                 whenever Supply.interval($ka) {
@@ -318,17 +359,18 @@ class MCPHTTPTransport is export {
                 next if $replay-max > 0 && %ev<id> <= $replay-max;
                 emit %ev<text>.encode;
             }
-        };
+        }.on-close({ detach() });
         Continue
     }
 
     method delete(Context $ctx --> Status) {
-        return $ctx.halt(:status(403), :msg('Forbidden'))
+        self!setup-metrics;
+        return self!reject($ctx, 403, 'origin', 'Forbidden')
             unless self!origin-ok($ctx);
-        return $ctx.halt(:status(400), :msg('Unsupported protocol version'))
+        return self!reject($ctx, 400, 'protocol-version', 'Unsupported protocol version')
             unless self!version-ok($ctx);
         my $sid = self!header($ctx, 'mcp-session-id');
-        return $ctx.halt(:status(400), :msg('Missing Mcp-Session-Id'))
+        return self!reject($ctx, 400, 'missing-session', 'Missing Mcp-Session-Id')
             unless $sid.defined && $sid.chars;
 
         my %s = $!lock.protect: {
@@ -336,10 +378,11 @@ class MCPHTTPTransport is export {
             %.sessions{$sid}:delete;
             $s // %();
         };
-        return $ctx.halt(:status(404), :msg('Session not found')) unless %s.elems;
+        return self!reject($ctx, 404, 'unknown-session', 'Session not found') unless %s.elems;
 
         %s<stop>.keep;
         %s<channel>.close;
+        $!metrics.dec('firefly_mcp_sessions', transport => 'http') with $!metrics;
 
         $ctx.status = 204;
         $ctx.body = Nil;
@@ -357,6 +400,7 @@ class MCPHTTPTransport is export {
                 history  => [],
             );
         }
+        $!metrics.inc('firefly_mcp_sessions', transport => 'http') with $!metrics;
         $id
     }
 
@@ -413,6 +457,8 @@ class MCPWebSocketTransport is export {
     has $.on-session;
     # 会话结束后回调：(Str $sid)
     has $.on-close;
+    # 可选指标注册表：会话数、消息数、拒绝数
+    has MetricsRegistry $.metrics;
 
     has %.sessions;
     has Lock $!lock .= new;
@@ -424,17 +470,28 @@ class MCPWebSocketTransport is export {
     }
 
     method handle(Context $ctx --> Status) {
+        if $!metrics.defined {
+            $!metrics.gauge('firefly_mcp_sessions', help => 'Active MCP sessions by transport');
+            $!metrics.counter('firefly_mcp_messages_total', help => 'MCP messages by transport');
+            $!metrics.counter('firefly_mcp_rejected_total', help => 'Rejected MCP requests by transport and reason');
+        }
         if $!max-sessions > 0 && self.session-count >= $!max-sessions {
+            $!metrics.inc('firefly_mcp_rejected_total', transport => 'ws', reason => 'max-sessions') with $!metrics;
             return $ctx.halt(:status(503), :msg('Too Many Sessions'));
         }
 
         my $self = self;
         my $on-session = $!on-session;
         my $on-close = $!on-close;
+        my $metrics = $!metrics;
 
         ws-jsonrpc($ctx, $!rpc, heartbeat => $!heartbeat,
                    origin-whitelist => @!origin-whitelist,
                    max-message-size => $!max-message-size,
+                   metrics => $metrics,
+                   on-message => -> $m {
+            $metrics.inc('firefly_mcp_messages_total', transport => 'ws') with $metrics;
+        },
                    on-session => -> $session {
             my $sid = $self!register($session);
             $on-session($sid, $session) if $on-session.defined;
@@ -460,14 +517,17 @@ class MCPWebSocketTransport is export {
     }
 
     method !register($session --> Str) {
-        $!lock.protect: {
-            my $sid = 'ws-' ~ (++$!seq);
-            %.sessions{$sid} = $session;
-            $sid;
+        my $sid = $!lock.protect: {
+            my $id = 'ws-' ~ (++$!seq);
+            %.sessions{$id} = $session;
+            $id;
         }
+        $!metrics.inc('firefly_mcp_sessions', transport => 'ws') with $!metrics;
+        $sid
     }
 
     method !unregister(Str:D $sid --> Nil) {
         $!lock.protect: { %.sessions{$sid}:delete };
+        $!metrics.dec('firefly_mcp_sessions', transport => 'ws') with $!metrics;
     }
 }

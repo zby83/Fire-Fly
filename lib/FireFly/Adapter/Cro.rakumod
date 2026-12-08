@@ -82,35 +82,35 @@ class CroApplication does Cro::Transform is export {
     method transformer(Supply $pipeline --> Supply) {
         supply {
             whenever $pipeline -> $request {
-                my $cl = $request.header('content-length');
-                my $too-large = $cl.defined && $cl.trim ~~ /^\d+$/ && $cl.Int > $!max-body-size;
-
-                my $res;
-                if $too-large {
-                    $res = self!error-response($request, 413, 'Payload Too Large');
+                # 必须在独立任务中处理：请求体往往在后续 TCP 包才到达，
+                # 若在 supply 的 when ever 回调里同步 await，会阻塞上游解析器，
+                # 导致请求体永远读不到（等满 body-timeout）。
+                whenever start { self!process($request) } -> $res {
+                    emit $res;
+                    # 错误响应要求关闭连接时结束响应流，由 Cro 关闭底层 socket
+                    done if ($res.header('connection') // '').lc.trim eq 'close';
                 }
-                elsif is-upgrade-request($request) || !$request.has-body {
-                    # 升级请求没有 HTTP body；无 body 请求直接交给应用
-                    $res = self!run-app($request, Buf.new);
-                }
-                else {
-                    my %r = self!read-body($request);
-                    if %r<status> eq 'ok' {
-                        $res = self!run-app($request, %r<body>);
-                    }
-                    elsif %r<status> eq 'large' {
-                        $res = self!error-response($request, 413, 'Payload Too Large');
-                    }
-                    else {
-                        $res = self!error-response($request, 408, 'Request Timeout');
-                    }
-                }
-
-                emit $res;
-                # 错误响应要求关闭连接时结束响应流，由 Cro 关闭底层 socket
-                done if ($res.header('connection') // '').lc.trim eq 'close';
             }
         }
+    }
+
+    method !process($request --> Cro::HTTP::Response) {
+        my $cl = $request.header('content-length');
+        my $too-large = $cl.defined && $cl.trim ~~ /^\d+$/ && $cl.Int > $!max-body-size;
+
+        if $too-large {
+            return self!error-response($request, 413, 'Payload Too Large');
+        }
+        elsif is-upgrade-request($request) || !$request.has-body {
+            # 升级请求没有 HTTP body；无 body 请求直接交给应用
+            return self!run-app($request, Buf.new);
+        }
+
+        my %r = self!read-body($request);
+        return self!run-app($request, %r<body>) if %r<status> eq 'ok';
+        return self!error-response($request, 413, 'Payload Too Large') if %r<status> eq 'large';
+        return self!error-response($request, 408, 'Request Timeout');
+        CATCH { default { return self!error-response($request, 500, 'Internal Server Error') } }
     }
 
     # 执行应用并施加整体超时。

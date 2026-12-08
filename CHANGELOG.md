@@ -1,0 +1,43 @@
+# Changelog
+
+本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
+
+## v0.12.0 — 生产化与发布准备
+
+### 新增
+
+- 长连接指标：`firefly_ws_connections`、`firefly_ws_messages_total{direction}`、`firefly_ws_rejected_total{reason}`、`firefly_sse_connections`、`firefly_mcp_sessions{transport}`、`firefly_mcp_messages_total{transport}`、`firefly_mcp_rejected_total{transport,reason}`。
+- `FireFly::Shutdown`：`register-shutdown` / `unregister-shutdown` / `run-shutdown-hooks`，供 CLI 与长连接组件协调停机。
+- 优雅停机覆盖长连接：WebSocket 以 `1001 server shutdown` 关闭，MCP GET 推送流结束，SSE 由广播终止；CLI 按 `--drain-timeout` 等待排空。
+- `bench/soak.raku`：并发 WS 回显、SSE `Last-Event-ID` 续传、MCP 会话建连/调用/推送/DELETE 的长稳脚本。
+- `t/24-longlived.rakutest`：长连接停机与指标回落；`t/25-http-body.rakutest`：真实 Cro 服务与客户端下的请求体回归。
+- README 新增「优雅停机（长时间连接）」「生产部署」「安全提示」「长稳测试」章节，并更新基准结论表。
+
+### 修复
+
+- 适配层改为每个请求在独立任务中处理（`whenever start { ... }`）。此前在 transform 的 supply 回调里同步读取请求体会阻塞 Cro 的 RequestParser，真实 HTTP 请求的 body 永远读不到，最终等满 `body-timeout` 返回 408。
+- `!process` 的各错误分支显式 `return`，避免块尾部 `CATCH` 覆盖返回值导致 408 响应变成 Nil。
+- `t/03-app` 适配异步响应，等待首个响应或超时。
+
+### 变更
+
+- META6 版本升至 `0.12.0`，`provides` 补入 `FireFly::Shutdown`。
+
+## v0.11.0 — 项目脚手架与部署模板
+
+### 新增
+
+- `firefly new MyApp`：生成应用模块、启动脚本、静态首页、健康检查、动态路由、自有测试、README、`.gitignore`，以及 `deploy/` 下的 systemd 单元与 nginx 反向代理样例。
+- 目标目录已存在且非空时需 `--force`；覆盖只影响模板文件，非模板文件保留。
+- `t/23-generate.rakutest` 覆盖生成、校验、`--force` 与生成物编译。
+
+## v0.10.0 — 协议一致性
+
+### 新增
+
+- JSON-RPC 2.0 官方测试向量：位置/命名参数、通知、空批量、全通知批量、非法请求对象、`id: null`、方法不存在、参数非法（`t/21-jsonrpc-conformance.rakutest`）。
+- MCP Streamable HTTP 规范清单（`t/22-mcp-http-conformance.rakutest`）：`Origin` 校验（不匹配 403）、`MCP-Protocol-Version` 缺失放行/不支持 400、SSE `id` 与 `Last-Event-ID` 续传、`allow-delete => False` 时 405、`Accept` / `Content-Type` 矩阵。
+
+### 变更
+
+- MCP HTTP POST / GET / DELETE 统一校验版本头与 `Origin`；`Content-Type` 允许带 `charset` 等参数。

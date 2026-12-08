@@ -91,8 +91,10 @@ sub mk-post-stream(Supply $stream) {
 sub run-adapter($req) {
     my $out;
     my $supply = $transform.transformer(Supply.from-list([$req]));
+    # 适配层在独立任务中处理请求，响应异步产出；react 里等到首个响应或超时
     react {
-        whenever $supply -> $res { $out = $res }
+        whenever $supply -> $res { $out = $res; done }
+        whenever Promise.in(5) { done }
     }
     $out
 }

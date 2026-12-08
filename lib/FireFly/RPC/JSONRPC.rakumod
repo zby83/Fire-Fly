@@ -3,6 +3,7 @@ unit module FireFly::RPC::JSONRPC;
 use JSON::Fast;
 use FireFly::Status;
 use FireFly::Context;
+use FireFly::Metrics;
 use FireFly::WebSocket;
 
 # 处理器可以抛出它来返回自定义错误码
@@ -131,18 +132,21 @@ class JSONRPC is export {
 # JSON-RPC over WebSocket：把当前请求升级为 WS，每条文本帧交给 handle-payload，
 # 有响应则回发 JSON 文本；通知（无 id）不回复。:&on-session 在连接建立时回调，
 # 可用于服务端主动推送（session.send）。并透传 Origin 白名单与消息大小上限。
+# :&on-message 在每条文本帧解析前回调，便于按传输层补充计数；:$metrics 透传给 web-socket。
 sub ws-jsonrpc(Context $ctx, JSONRPC:D $rpc, Numeric :$heartbeat = 0,
                 :@origin-whitelist, Int :$max-message-size = 0,
-                :&on-session --> Status) is export {
+                :&on-session, :&on-message,
+                MetricsRegistry :$metrics --> Status) is export {
     web-socket($ctx, -> $session {
         &on-session($session) if &on-session.defined;
 
         $session.messages.tap: -> $m {
             if $m ~~ Str {
+                &on-message($m) if &on-message.defined;
                 my $out = $rpc.handle-payload($m, $ctx);
                 $session.send(to-json($out, :!pretty)) if $out.defined;
             }
         };
     }, heartbeat => $heartbeat, origin-whitelist => @origin-whitelist,
-       max-message-size => $max-message-size)
+       max-message-size => $max-message-size, :$metrics)
 }

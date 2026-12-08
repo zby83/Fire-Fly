@@ -1,0 +1,86 @@
+use Test;
+use lib 'lib';
+
+use Cro::HTTP::Client;
+use Cro::HTTP::Server;
+use FireFly::App;
+
+# 回归：真实 HTTP 客户端 + 适配层
+# 之前的适配层在 supply 回调里同步等待请求体，而 Cro 的请求体常在后续
+# TCP 包才到达，会阻塞解析链直到 body-timeout（表现为 POST 一律 408）。
+
+my $port = 22000 + (^1000).pick;
+
+my $app = App.new(max-body-size => 8, body-timeout => 2);
+$app.add('GET', '/ping', -> $ctx { $ctx.text('pong') });
+$app.add('POST', '/echo', -> $ctx { $ctx.text($ctx.body-text) });
+
+my $server = Cro::HTTP::Server.new(
+    host        => '127.0.0.1',
+    :$port,
+    application => $app.as-transform,
+);
+$server.start;
+
+sub wait-until(&cond, Numeric $limit = 5 --> Bool) {
+    my $t0 = now;
+    until &cond() || now - $t0 > $limit {
+        await Promise.in(0.02);
+    }
+    &cond()
+}
+
+# body 可能已解析为 Str，也可能是 Promise，两种都兼容
+sub body-str($res --> Str) {
+    my $b = $res.body;
+    ($b ~~ Awaitable ?? (await $b).Str !! $b.Str) // ''
+}
+
+subtest '真实 HTTP 客户端 POST 请求体透传' => {
+    my $res = await Cro::HTTP::Client.post(
+        "http://127.0.0.1:$port/echo",
+        content-type => 'text/plain',
+        body         => 'hello',
+    );
+    is $res.status, 200, '200';
+    is body-str($res), 'hello', 'body';
+};
+
+subtest '请求体晚于请求头到达（独立 TCP 包）' => {
+    my $sock = await IO::Socket::Async.connect('127.0.0.1', $port);
+    my $text = '';
+    $sock.Supply(:bin).tap(
+        -> $buf { $text ~= $buf.decode('utf-8') },
+        done => -> { },
+        quit => -> { },
+    );
+    await $sock.write("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n".encode);
+    await Promise.in(0.3);
+    await $sock.write('hello'.encode);
+    ok wait-until({ $text.contains('hello') }), '分片请求体被完整读取并回显';
+    $sock.close;
+};
+
+subtest '超过 max-body-size → 413' => {
+    my $res;
+    # Cro 客户端默认把 4xx 当异常抛出，这里从异常里取回响应
+    try {
+        $res = await Cro::HTTP::Client.post(
+            "http://127.0.0.1:$port/echo",
+            content-type => 'text/plain',
+            body         => '123456789',
+        );
+        CATCH { default { $res = $_.?response } }
+    }
+    is $res.status, 413, '413';
+    is body-str($res), 'Payload Too Large', 'body';
+};
+
+subtest 'GET 不受影响' => {
+    my $res = await Cro::HTTP::Client.get("http://127.0.0.1:$port/ping");
+    is $res.status, 200, '200';
+    is body-str($res), 'pong', 'body';
+};
+
+$server.stop;
+done-testing;
