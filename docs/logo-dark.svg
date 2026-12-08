@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 160" width="480" height="160" role="img" aria-label="FireFly">
+  <!-- FireFly 标志：深色背景版本 -->
+  <defs>
+    <linearGradient id="wing" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#A7F3E9"/>
+      <stop offset="1" stop-color="#2FB8C9"/>
+    </linearGradient>
+    <linearGradient id="flame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFE08A"/>
+      <stop offset="0.55" stop-color="#FFAA1D"/>
+      <stop offset="1" stop-color="#FF6A00"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFB703" stop-opacity="0.5"/>
+      <stop offset="0.6" stop-color="#FFB703" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#FFB703" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="core" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFFCE8"/>
+      <stop offset="0.55" stop-color="#FFE066"/>
+      <stop offset="1" stop-color="#FFB703" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <g transform="translate(16,20)">
+    <circle cx="60" cy="66" r="46" fill="url(#halo)"/>
+
+    <ellipse cx="36" cy="46" rx="10" ry="26" fill="url(#wing)" opacity="0.85"
+             transform="rotate(-30 36 46)"/>
+    <ellipse cx="84" cy="46" rx="10" ry="26" fill="url(#wing)" opacity="0.85"
+             transform="rotate(30 84 46)"/>
+
+    <path d="M54 30 C49 22 43 19 37 17" fill="none" stroke="#FFA94D" stroke-width="2.4"
+          stroke-linecap="round"/>
+    <path d="M66 30 C71 22 77 19 83 17" fill="none" stroke="#FFA94D" stroke-width="2.4"
+          stroke-linecap="round"/>
+
+    <circle cx="60" cy="38" r="10" fill="#FFD166"/>
+
+    <path d="M60 46 C49 60 43 72 43 82 C43 95 50 105 60 110 C70 105 77 95 77 82
+             C77 72 71 60 60 46 Z" fill="url(#flame)"/>
+
+    <circle cx="60" cy="92" r="18" fill="url(#core)" opacity="0.75"/>
+    <circle cx="60" cy="92" r="7" fill="#FFFCE8"/>
+
+    <circle cx="98" cy="98" r="3.2" fill="#FFC94D" opacity="0.8"/>
+    <circle cx="24" cy="90" r="2.4" fill="#FFC94D" opacity="0.6"/>
+    <circle cx="104" cy="70" r="2" fill="#FFC94D" opacity="0.5"/>
+  </g>
+
+  <text x="156" y="96" font-family="Segoe UI, Inter, Helvetica Neue, Arial, sans-serif"
+        font-size="56" font-weight="700" letter-spacing="-1.5" fill="#F2F5F9">FireFly</text>
+  <text x="160" y="124" font-family="Segoe UI, Inter, Helvetica Neue, Arial, sans-serif"
+        font-size="13" font-weight="600" letter-spacing="4.2" fill="#8A99A8">RAKU WEB FRAMEWORK</text>
+</svg>

@@ -1,5 +1,12 @@
 # FireFly
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo.svg" alt="FireFly" width="360">
+  </picture>
+</p>
+
 基于 Cro::HTTP 的小型 FireFly 框架：段匹配路由 + 洋葱中间件 + JSON-RPC 2.0 / MCP / SSE / WebSocket，内置静态文件、CORS 与 gzip 压缩。
 
 后续计划见 [ROADMAP.md](ROADMAP.md)。
