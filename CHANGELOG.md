@@ -2,6 +2,16 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.1.3 — 发布元信息
+
+### 修复
+
+- `META6.json` 增加 `auth: gitee:skyter10086`，满足 `raku-pm check` / `publish` 的作者身份校验。
+
+### 兼容性
+
+- 仅元数据，库代码与 API 不变。
+
 ## v1.1.2 — gRPC-Web 基准
 
 ### 新增
