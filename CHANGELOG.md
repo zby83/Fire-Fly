@@ -2,6 +2,21 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.1.1 — gRPC-Web 收尾
+
+### 新增
+
+- `GRPCWeb.new(:max-message-size)`：入站一元消息与服务端流单条消息超限时以 gRPC 状态 8（RESOURCE_EXHAUSTED）结束，流式超限立即停止上游并写 trailer。
+- `GRPCError`：处理器主动抛出并指定 `status` / `message`，一元与流式错误都会沿用该状态。
+- gRPC-Web 指标（传入 `:metrics` 时启用）：`firefly_grpc_requests_total{method,status}`、`firefly_grpc_request_duration_seconds{method}`、`firefly_grpc_stream_messages_total{method}`。
+- `grpc-web-cors`：浏览器场景的 CORS 预设，放行 `content-type` / `x-grpc-web` / `x-user-agent` / `grpc-timeout` 并暴露 `grpc-status` / `grpc-message` / `grpc-status-details-bin`。
+- 示例应用新增 `/grpc` 一元回显与服务端流，以及浏览器演示页 `/static/grpc.html`。
+- `t/26-grpc-web` 增补消息大小上限、`GRPCError`、指标与 CORS 预设子测试。
+
+### 兼容性
+
+- 纯新增，`GRPCWeb` 既有构造与响应行为不变。
+
 ## v1.1.0 — gRPC-Web 适配
 
 ### 新增

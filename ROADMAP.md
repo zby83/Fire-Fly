@@ -1,6 +1,6 @@
 # FireFly Roadmap
 
-基线：v1.1.0（2026-12-08 新增 gRPC-Web 适配）。v0.12.0 阶段的目标是在 v1.0 API 冻结前补齐协议一致性、安全边界、项目脚手架与生产化验证。
+基线：v1.1.1（2026-12-08 gRPC-Web 收尾：大小上限、错误码、指标、CORS 预设与浏览器演示）。v0.12.0 阶段的目标是在 v1.0 API 冻结前补齐协议一致性、安全边界、项目脚手架与生产化验证。
 范围依据：[开发文档](../Raku-WebFramework-可行性分析.md) 的 M0～M5 与风险登记册。
 
 ## 一、对照开发文档的完成情况
@@ -48,7 +48,7 @@
 
 ### P2 延后（v1.1+，按需）
 
-- gRPC-Web（一元 + 服务端流）：已完成（v1.1.0，`FireFly::GRPC::Web`、`t/26`）。
+- gRPC-Web（一元 + 服务端流）：已完成（v1.1.0，`FireFly::GRPC::Web`、`t/26`）；v1.1.1 补齐消息大小上限、`GRPCError`、指标与 `grpc-web-cors` 预设。
 - GraphQL 可选适配（先验证 `GraphQL:ver<0.6.2>` 可维护性）。
 - 模板、静态站点等非核心能力：保持不做。
 
@@ -65,6 +65,7 @@
 | v0.12.3 | 已完成：测试稳定性 | `t/12` 在 Linux 改用系统 `gzip -dc`，避免原生 `inflate` 偶发终止测试进程 |
 | v1.0.0 | 已完成：API 冻结（2026-12-08） | 承诺面按 SemVer 管理；冻结检查全部通过（provides / 全量测试 / 干净前缀安装） |
 | v1.1.0 | 已完成：gRPC-Web（2026-12-08） | `FireFly::GRPC::Web` 一元 + 服务端流、二进制 / base64 文本模式、trailer 帧与错误码；`t/26-grpc-web` |
+| v1.1.1 | 已完成：gRPC-Web 收尾（2026-12-08） | `max-message-size`（状态 8）、`GRPCError`、gRPC 指标、`grpc-web-cors`、示例 `/grpc` 与 `grpc.html` |
 | v1.2.0 | 可选协议 | GraphQL 适配（按实际需求触发） |
 
 ## 四、需要拍板的决策

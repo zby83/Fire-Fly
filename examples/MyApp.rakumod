@@ -2,8 +2,8 @@ unit module MyApp;
 
 use JSON::Fast;
 use FireFly::App;
+use FireFly::GRPC::Web;
 use FireFly::Metrics;
-use FireFly::Middleware::CORS;
 use FireFly::Middleware::Compression;
 use FireFly::Middleware::Metrics;
 use FireFly::Session;
@@ -45,6 +45,7 @@ sub app is export {
     <li><a href="/users/42">/users/{id:int}</a></li>
     <li><a href="/static/index.html">/static/index.html</a></li>
     <li><a href="/static/ws.html">/static/ws.html（WebSocket 广播演示）</a></li>
+    <li><a href="/static/grpc.html">/static/grpc.html（gRPC-Web 一元与流式演示）</a></li>
     <li><a href="/metrics">/metrics</a></li>
   </ul>
 </body>
@@ -78,6 +79,14 @@ HTML
     $app.add('POST', '/echo', -> $ctx {
         $ctx.text($ctx.body-text)
     });
+
+    # gRPC-Web：一元回显与服务端流演示；prefix 收窄到 /grpc 之下，避免接管全部 POST
+    my $grpc = GRPCWeb.new(metrics => $registry, max-message-size => 1_048_576);
+    $grpc.add('demo.Echo/Echo', -> Blob $request, $ctx { $request });
+    $grpc.add('demo.Echo/Stream', -> Blob $request, $ctx {
+        Supply.interval(0.15).map(-> $i { "tick {$i + 1}".encode }).head(5)
+    });
+    $grpc.install($app, prefix => '/grpc');
 
     # 静态文件：public 目录相对本模块定位，不依赖启动时的工作目录
     $app.add('GET', '/static/{*path}', static-files(root => $public.Str));
@@ -120,7 +129,7 @@ HTML
     $app.add('GET', '/metrics', metrics-endpoint($registry));
 
     # 中间件：phase 只决定编译次序，运行时统一是洋葱链
-    $app.intercept('Setup', cors());
+    $app.intercept('Setup', grpc-web-cors());
     $app.intercept('Setup', session-middleware());
     $app.intercept('Features', compression(threshold => 512));
     $app.intercept('Monitoring', metrics($registry));

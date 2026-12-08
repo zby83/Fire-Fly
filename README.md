@@ -82,7 +82,7 @@ raku -I<fire-fly 仓库>\lib -Ilib bin\myapp --port=3000
 
 ## 示例
 
-仓库自带一个可直接运行的示例应用 [examples/MyApp.rakumod](examples/MyApp.rakumod)，演示路由、JSON、表单、会话、中间件、静态文件、指标端点与 WebSocket 广播：
+仓库自带一个可直接运行的示例应用 [examples/MyApp.rakumod](examples/MyApp.rakumod)，演示路由、JSON、表单、会话、中间件、静态文件、指标端点、WebSocket 广播与 gRPC-Web：
 
 ```powershell
 raku -Ilib -Iexamples bin\firefly --port=3000 MyApp
@@ -100,6 +100,9 @@ raku -Ilib -Iexamples bin\firefly --port=3000 MyApp
 | `GET /me` | 读取当前会话中的用户 |
 | `GET /static/index.html` | `examples/public` 下的静态文件，附带 `style.css` |
 | `GET /static/ws.html` | WebSocket 广播演示页（多标签页互发消息） |
+| `GET /static/grpc.html` | gRPC-Web 演示页（手写帧头的一元回显与服务端流） |
+| `POST /grpc/demo.Echo/Echo` | gRPC-Web 一元回显（原始字节透传） |
+| `POST /grpc/demo.Echo/Stream` | gRPC-Web 服务端流（每 150ms 一条，共 5 条） |
 | `GET /ws` | WebSocket 升级端点，文本消息以 JSON 广播给所有连接 |
 | `GET /ws/clients` | 当前 WebSocket 连接数（JSON） |
 | `GET /metrics` | Prometheus 文本格式指标 |
@@ -351,10 +354,24 @@ $grpc.install($app);                  # 默认接管 POST /{*grpc-path}
 - 请求 `Content-Type` 接受 `application/grpc-web+proto`（二进制）与 `application/grpc-web-text+proto`（base64），`+proto` 可省略；其余类型返回 415。
 - 帧格式为 5 字节头（1 字节标志 + 4 字节大端长度）+ 负载；响应数据帧后追加 trailer 帧（标志 `0x80`），内含 `grpc-status` / `grpc-message`。
 - 一元处理器返回 `Blob`（或 `Str`，按 UTF-8 编码）；服务端流返回 `Supply`，逐条消息输出，正常结束或出错都会补上 trailer。
-- 错误码：处理器异常 13（INTERNAL），方法不存在 12（UNIMPLEMENTED），压缩消息与非法请求帧 13；gRPC 级错误仍使用 HTTP 200，状态在 trailer 中。
+- 错误码：处理器异常 13（INTERNAL），方法不存在 12（UNIMPLEMENTED），压缩消息与非法请求帧 13，超过 `max-message-size` 为 8（RESOURCE_EXHAUSTED）；gRPC 级错误仍使用 HTTP 200，状态在 trailer 中。
+- 处理器可抛出 `GRPCError.new(:status(5), :message('not found'))` 指定错误状态与消息，一元与流式都会沿用。
+- `GRPCWeb.new(:max-message-size(1_048_576))` 限制入站一元消息与服务端流单条消息大小；0 表示不限制。
+- 传入 `:metrics($registry)` 后记录 `firefly_grpc_requests_total{method,status}`、`firefly_grpc_request_duration_seconds{method}`、`firefly_grpc_stream_messages_total{method}`。
 - `install($app, :prefix('/grpc'))` 可把路由收窄到 `/grpc/...`，避免默认的 `POST /{*grpc-path}` 接管全部 POST。
-- 浏览器配合时，用 CORS 中间件放行 `POST`、`content-type`、`x-grpc-web` 等请求头，并 `expose-headers => ['grpc-status', 'grpc-message']`。
-- 帧助手 `grpc-frame` / `grpc-trailer-frame` / `grpc-parse-frames` 可直接用于网关或测试。
+- 浏览器场景用 `grpc-web-cors` 预设替代手写 CORS：放行 `content-type` / `x-grpc-web` / `x-user-agent` / `grpc-timeout`，并暴露 `grpc-status` / `grpc-message` / `grpc-status-details-bin`。
+
+```raku
+use FireFly::GRPC::Web;
+use FireFly::Metrics;
+
+my $registry = MetricsRegistry.new;
+my $grpc = GRPCWeb.new(metrics => $registry, max-message-size => 1_048_576);
+$grpc.install($app, prefix => '/grpc');
+$app.intercept('Setup', grpc-web-cors(origins => ('https://example.com',)));
+```
+
+- 帧助手 `grpc-frame` / `grpc-trailer-frame` / `grpc-parse-frames` 可直接用于网关或测试；浏览器演示见 `examples/public/grpc.html`。
 
 ### 指标（FireFly::Metrics）
 

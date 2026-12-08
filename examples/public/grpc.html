@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FireFly gRPC-Web 演示</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <style>
+    button { margin-right: 0.5rem; padding: 0.35rem 0.8rem; cursor: pointer; }
+    input { padding: 0.35rem 0.5rem; width: 14rem; }
+    pre { background: #edf2f7; padding: 0.75rem; border-radius: 4px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <h1>gRPC-Web 演示</h1>
+  <p>浏览器直接以 <code>application/grpc-web+proto</code> 访问 <code>/grpc/demo.Echo/*</code>，手写 5 字节帧头并解析 trailer。</p>
+  <p>
+    <input id="msg" value="hello firefly">
+    <button id="unary">一元回显</button>
+    <button id="stream">服务端流</button>
+  </p>
+  <pre id="log">等待操作…</pre>
+  <p><a href="/">返回示例首页</a></p>
+
+  <script>
+    const logEl = document.getElementById('log');
+    const log = (text) => { logEl.textContent += '\n' + text; };
+
+    // 数据帧：1 字节标志（0） + 4 字节大端长度 + 负载
+    function grpcFrame(bytes) {
+      const out = new Uint8Array(5 + bytes.length);
+      new DataView(out.buffer).setUint32(1, bytes.length, false);
+      out.set(bytes, 5);
+      return out;
+    }
+
+    // 增量解析：返回已完整的帧与尚未凑齐的尾部字节
+    function parseFrames(buf) {
+      const frames = [];
+      let offset = 0;
+      while (buf.length - offset >= 5) {
+        const len = new DataView(buf.buffer, buf.byteOffset + offset, 5).getUint32(1, false);
+        if (buf.length - offset - 5 < len) break;
+        frames.push({ flag: buf[offset], data: buf.slice(offset + 5, offset + 5 + len) });
+        offset += 5 + len;
+      }
+      return { frames, rest: buf.slice(offset) };
+    }
+
+    function trailerStatus(data) {
+      const match = new TextDecoder().decode(data).match(/grpc-status:\s*(\d+)/);
+      return match ? match[1] : '?';
+    }
+
+    function concat(a, b) {
+      const out = new Uint8Array(a.length + b.length);
+      out.set(a);
+      out.set(b, a.length);
+      return out;
+    }
+
+    async function unary() {
+      const payload = new TextEncoder().encode(document.getElementById('msg').value);
+      const res = await fetch('/grpc/demo.Echo/Echo', {
+        method: 'POST',
+        headers: { 'content-type': 'application/grpc-web+proto' },
+        body: grpcFrame(payload),
+      });
+      const buf = new Uint8Array(await res.arrayBuffer());
+      const { frames } = parseFrames(buf);
+      const messages = frames.filter((f) => !(f.flag & 0x80))
+                             .map((f) => new TextDecoder().decode(f.data));
+      const trailer = frames.find((f) => f.flag & 0x80);
+      log('一元回显：' + messages.join(' | ') + '，grpc-status=' + (trailer ? trailerStatus(trailer.data) : '?'));
+    }
+
+    async function stream() {
+      const res = await fetch('/grpc/demo.Echo/Stream', {
+        method: 'POST',
+        headers: { 'content-type': 'application/grpc-web+proto' },
+        body: grpcFrame(new Uint8Array(0)),
+      });
+      const reader = res.body.getReader();
+      let buf = new Uint8Array(0);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf = concat(buf, value);
+        const parsed = parseFrames(buf);
+        buf = parsed.rest;
+        for (const f of parsed.frames) {
+          if (f.flag & 0x80) log('流结束：grpc-status=' + trailerStatus(f.data));
+          else log('收到：' + new TextDecoder().decode(f.data));
+        }
+      }
+    }
+
+    document.getElementById('unary').addEventListener('click', () => {
+      unary().catch((e) => log('一元请求失败：' + e));
+    });
+    document.getElementById('stream').addEventListener('click', () => {
+      logEl.textContent = '流式响应：';
+      stream().catch((e) => log('流式请求失败：' + e));
+    });
+  </script>
+</body>
+</html>

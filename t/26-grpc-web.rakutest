@@ -7,6 +7,7 @@ use Cro::HTTP::Server;
 use FireFly::App;
 use FireFly::Context;
 use FireFly::GRPC::Web;
+use FireFly::Metrics;
 use FireFly::Status;
 
 class FakeRequest {
@@ -24,6 +25,17 @@ sub make-ctx(Str:D $path, $body, Str :$ct = 'application/grpc-web+proto' --> Con
     );
     $ctx.set-params(%(grpc-path => $path.subst(/^ '/'+/, '')));
     $ctx
+}
+
+sub cors-ctx(Str:D :$method = 'POST', :%headers --> Context) {
+    my %h = %headers.pairs.map({ .key.lc => .value.Str });
+    Context.new(
+        request         => FakeRequest.new(h => %h),
+        method          => $method,
+        path            => '/grpc/demo.Echo/Echo',
+        original-target => '/grpc/demo.Echo/Echo',
+        request-body    => Buf.new,
+    )
 }
 
 sub body-bytes($ctx --> Blob) {
@@ -244,6 +256,104 @@ subtest '服务端流出错' => {
     is @frames.tail<flag>, 0x80, 'trailer 收尾';
     like @frames.tail<data>.decode, /'grpc-status: 13'/, '错误状态';
     like @frames.tail<data>.decode, /'stream boom'/, '错误消息';
+};
+
+subtest '消息大小上限（一元入站）' => {
+    my $g = GRPCWeb.new(max-message-size => 4);
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { $req });
+    my $h = $g.handler;
+
+    my $ok = make-ctx('/demo.Echo/Echo', grpc-frame('abcd'.encode));
+    $h($ok);
+    is data-frames($ok).elems, 1, '恰好等于上限时放行';
+    like trailer-text($ok), /'grpc-status: 0'/, '成功 trailer';
+
+    my $big = make-ctx('/demo.Echo/Echo', grpc-frame('hello'.encode));
+    $h($big);
+    like $big.headers<grpc-status>, /^ '8' $/, 'RESOURCE_EXHAUSTED 响应头';
+    is data-frames($big).elems, 0, '超限不调用处理器';
+    like trailer-text($big), /'grpc-status: 8'/, 'trailer 状态 8';
+    like trailer-text($big), /'exceeds max-message-size'/, '说明原因';
+};
+
+subtest '消息大小上限（服务端流）' => {
+    my $g = GRPCWeb.new(max-message-size => 4);
+    $g.add('demo.Echo/Stream', -> Blob $req, $ctx {
+        Supply.from-list(['ok'.encode, 'toolong'.encode, 'never'.encode])
+    });
+    my $ctx = make-ctx('/demo.Echo/Stream', grpc-frame(Buf.new));
+    $g.handler()($ctx);
+
+    my @frames = grpc-parse-frames(collect-body($ctx.body));
+    is @frames.grep({ ($_<flag> +& 0x80) == 0 }).map({ $_<data>.decode }).join(','),
+       'ok', '仅发出未超限的消息';
+    like @frames.tail<data>.decode, /'grpc-status: 8'/, '超限结束流';
+    like @frames.tail<data>.decode, /'exceeds max-message-size'/, '消息说明原因';
+};
+
+subtest 'GRPCError 自定义状态' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx {
+        die GRPCError.new(:status(5), :message('not found'));
+    });
+    my $ctx = make-ctx('/demo.Echo/Echo', grpc-frame(Buf.new));
+    $g.handler()($ctx);
+    like $ctx.headers<grpc-status>, /^ '5' $/, '一元处理器可指定状态';
+    like trailer-text($ctx), /'grpc-message: not found'/, '消息透传';
+
+    my $gs = GRPCWeb.new;
+    $gs.add('demo.Echo/Stream', -> Blob $req, $ctx {
+        supply { emit 'a'.encode; die GRPCError.new(:status(9), :message('failed precondition')) }
+    });
+    my $sc = make-ctx('/demo.Echo/Stream', grpc-frame(Buf.new));
+    $gs.handler()($sc);
+    my @frames = grpc-parse-frames(collect-body($sc.body));
+    like @frames.tail<data>.decode, /'grpc-status: 9'/, '流内错误沿用自定义状态';
+    like @frames.tail<data>.decode, /'failed precondition'/, '流内错误消息';
+};
+
+subtest 'gRPC-Web 指标' => {
+    my $registry = MetricsRegistry.new;
+    my $g = GRPCWeb.new(metrics => $registry);
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { $req });
+    $g.add('demo.Echo/Stream', -> Blob $req, $ctx {
+        Supply.from-list(['a'.encode, 'b'.encode, 'c'.encode])
+    });
+    my $h = $g.handler;
+
+    $h(make-ctx('/demo.Echo/Echo', grpc-frame('x'.encode)));
+    $h(make-ctx('/demo.Echo/Missing', grpc-frame('x'.encode)));
+    my $sctx = make-ctx('/demo.Echo/Stream', grpc-frame(Buf.new));
+    $h($sctx);
+    collect-body($sctx.body);   # 消费流式响应直到 trailer 写出
+
+    my Str $text = $registry.render;
+    like $text, /'firefly_grpc_requests_total{method="demo.Echo/Echo",status="0"} 1'/, '一元成功计数';
+    like $text, /'firefly_grpc_requests_total{method="demo.Echo/Missing",status="12"} 1'/, '错误状态计数';
+    like $text, /'firefly_grpc_request_duration_seconds_count{method="demo.Echo/Echo"} 1'/, '耗时直方图';
+    like $text, /'firefly_grpc_stream_messages_total{method="demo.Echo/Stream"} 3'/, '流式消息计数';
+};
+
+subtest 'grpc-web-cors 预设' => {
+    my $mw = grpc-web-cors(origins => ('http://localhost:3000',));
+
+    my $pre = cors-ctx(method => 'OPTIONS', headers => %(
+        origin                        => 'http://localhost:3000',
+        access-control-request-method => 'POST',
+        access-control-request-headers => 'content-type, x-grpc-web',
+    ));
+    my $st = $mw($pre, -> $ctx { Continue });
+    is $st, Stop, '预检直接终止';
+    is $pre.status, 204, '204';
+    is $pre.headers<access-control-allow-origin>, 'http://localhost:3000', '回显来源';
+    like $pre.headers<access-control-allow-methods>, /'POST'/, '放行 POST';
+    like $pre.headers<access-control-allow-headers>, /'content-type'/, '放行 content-type';
+    like $pre.headers<access-control-allow-headers>, /'x-grpc-web'/, '放行 x-grpc-web';
+
+    my $post = cors-ctx(method => 'POST', headers => %(origin => 'http://localhost:3000'));
+    $mw($post, -> $ctx { Continue });
+    like $post.headers<access-control-expose-headers>, /'grpc-status'/, '暴露 grpc-status';
+    like $post.headers<access-control-expose-headers>, /'grpc-message'/, '暴露 grpc-message';
 };
 
 subtest '真实 HTTP 集成' => {

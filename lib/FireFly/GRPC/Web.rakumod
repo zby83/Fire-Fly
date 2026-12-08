@@ -3,11 +3,46 @@ unit module FireFly::GRPC::Web;
 use Base64;
 use FireFly::Status;
 use FireFly::Context;
+use FireFly::Metrics;
+use FireFly::Middleware::CORS;
 
 # 帧解析失败（请求体截断、长度非法等）
 class X::FireFly::GRPC is Exception is export {
     has Str $.reason = 'invalid frame';
     method message(--> Str) { "Invalid gRPC-Web frame: {$.reason}" }
+}
+
+# 处理器主动抛出的 gRPC 错误；status 默认 13（INTERNAL）。
+# 用法：die GRPCError.new(:status(5), :message('not found'));
+class GRPCError is Exception is export {
+    has Int $.status = 13;
+    has Str $!grpc-message = 'internal error';
+
+    submethod BUILD(Int :$status = 13, Str :$message = 'internal error') {
+        $!status = $status;
+        $!grpc-message = $message;
+    }
+
+    method message(--> Str) { $!grpc-message }
+}
+
+# 浏览器场景的 CORS 预设：放行 gRPC-Web 请求头，并暴露 trailer 相关响应头。
+sub grpc-web-cors(
+    :@origins = ('*',),
+    :@methods = <GET HEAD POST OPTIONS>,
+    :@headers = <content-type x-grpc-web x-user-agent grpc-timeout>,
+    :$credentials = False,
+    Int :$max-age = 86400,
+    --> Callable
+) is export {
+    cors(
+        :@origins,
+        :@methods,
+        :@headers,
+        :$credentials,
+        :$max-age,
+        expose-headers => <grpc-status grpc-message grpc-status-details-bin>,
+    )
 }
 
 # 把消息体封装成 gRPC-Web 帧：1 字节标志 + 4 字节大端长度 + 负载。
@@ -79,6 +114,24 @@ my sub payload-blob($v --> Blob) {
 class GRPCWeb is export {
     has %!handlers;
     has Str $!prefix = '';
+    has Int $!max-message-size = 0;
+    has MetricsRegistry $!metrics;
+    has Str $!requests-metric = '';
+    has Str $!duration-metric = '';
+    has Str $!stream-metric = '';
+
+    # :max-message-size 为 0 表示不限制（单位：字节）；传入 :metrics 后记录 gRPC-Web 指标。
+    submethod TWEAK(Int :$max-message-size = 0, MetricsRegistry :$metrics, Str :$metrics-prefix = 'firefly') {
+        $!max-message-size = $max-message-size;
+        $!metrics = $metrics;
+        return without $metrics;
+        $!requests-metric = "{$metrics-prefix}_grpc_requests_total";
+        $!duration-metric = "{$metrics-prefix}_grpc_request_duration_seconds";
+        $!stream-metric = "{$metrics-prefix}_grpc_stream_messages_total";
+        $!metrics.counter($!requests-metric, help => 'gRPC-Web requests by method and status');
+        $!metrics.histogram($!duration-metric, help => 'gRPC-Web request duration in seconds');
+        $!metrics.counter($!stream-metric, help => 'gRPC-Web response messages in server streams');
+    }
 
     # 注册方法；路径形如 'package.Service/Method'，首尾斜杠会被忽略。
     method add(Str:D $path, &handler --> Nil) {
@@ -104,6 +157,7 @@ class GRPCWeb is export {
     }
 
     method !serve($ctx --> Status) {
+        my Instant $start = now;
         my Str $method-path = ($ctx.params<grpc-path> // '').Str;
         if !$method-path.chars {
             $method-path = $ctx.path;
@@ -133,7 +187,7 @@ class GRPCWeb is export {
         if $text {
             my Str $b64 = $raw.decode('utf-8').subst(/\s+/, '', :g);
             unless $b64 ~~ /^ <[A..Z a..z 0..9 + / =]>* $/ {
-                return self!error-response($ctx, 13, 'invalid base64 request body', $text);
+                return self!error-response($ctx, 13, 'invalid base64 request body', $text, $method-path, $start);
             }
             if $b64.chars {
                 my $decoded;
@@ -142,7 +196,8 @@ class GRPCWeb is export {
                     $decoded = decode-base64($b64, :bin);
                     CATCH { default { $err = $_ } }
                 }
-                return self!error-response($ctx, 13, 'invalid base64 request body', $text) with $err;
+                return self!error-response($ctx, 13, 'invalid base64 request body', $text, $method-path, $start)
+                    with $err;
                 $raw = $decoded;
             }
             else {
@@ -156,49 +211,67 @@ class GRPCWeb is export {
             @frames = grpc-parse-frames($raw);
             CATCH { default { $frames-err = $_ } }
         }
-        return self!error-response($ctx, 13, 'malformed request frame: ' ~ $frames-err.message, $text)
+        return self!error-response($ctx, 13, 'malformed request frame: ' ~ $frames-err.message, $text,
+                                   $method-path, $start)
             with $frames-err;
 
-        return self!error-response($ctx, 13, 'unexpected trailer frame in request', $text)
+        return self!error-response($ctx, 13, 'unexpected trailer frame in request', $text, $method-path, $start)
             if @frames.first({ (($_<flag> +& 0x80) != 0) });
-        return self!error-response($ctx, 12, 'compressed messages are not supported', $text)
+        return self!error-response($ctx, 12, 'compressed messages are not supported', $text, $method-path, $start)
             if @frames.first({ (($_<flag> +& 0x01) != 0) });
 
         my @data = @frames.grep({ (($_<flag> +& 0x80) == 0) }).List;
         unless @data.elems == 1 {
             return self!error-response(
-                $ctx, 13, "unary request expects exactly one message, got {@data.elems}", $text);
+                $ctx, 13, "unary request expects exactly one message, got {@data.elems}", $text,
+                $method-path, $start);
+        }
+
+        my Blob $request = @data[0]<data>;
+        if $!max-message-size > 0 && $request.bytes > $!max-message-size {
+            return self!error-response(
+                $ctx, 8,
+                "request message of {$request.bytes} bytes exceeds max-message-size {$!max-message-size}",
+                $text, $method-path, $start);
         }
 
         my $h = %!handlers{$method-path};
-        return self!error-response($ctx, 12, "method not found: $method-path", $text) unless $h.defined;
+        return self!error-response($ctx, 12, "method not found: $method-path", $text, $method-path, $start)
+            unless $h.defined;
 
         my $result;
         my $call-err;
         try {
-            $result = $h(@data[0]<data>, $ctx);
+            $result = $h($request, $ctx);
             CATCH { default { $call-err = $_ } }
         }
-        return self!error-response($ctx, 13, $call-err.message // 'handler failed', $text) with $call-err;
+        if $call-err.defined {
+            return self!error-response($ctx, $call-err.status, $call-err.message, $text, $method-path, $start)
+                if $call-err ~~ GRPCError;
+            return self!error-response($ctx, 13, $call-err.message // 'handler failed', $text,
+                                       $method-path, $start);
+        }
 
         given $result {
-            when Supply { return self!stream-response($ctx, $_, $text) }
-            when Blob   { return self!unary-response($ctx, $_, $text) }
-            when Str    { return self!unary-response($ctx, $_.encode('utf-8'), $text) }
+            when Supply { return self!stream-response($ctx, $_, $text, $method-path, $start) }
+            when Blob   { return self!unary-response($ctx, $_, $text, $method-path, $start) }
+            when Str    { return self!unary-response($ctx, $_.encode('utf-8'), $text, $method-path, $start) }
         }
 
         self!error-response($ctx, 13,
-            'handler returned an unsupported value (expected Blob or Supply)', $text);
+            'handler returned an unsupported value (expected Blob or Supply)', $text, $method-path, $start);
     }
 
-    method !unary-response($ctx, Blob $payload, Bool $text --> Status) {
+    method !unary-response($ctx, Blob $payload, Bool $text, Str $method, Instant $start --> Status) {
         my Buf $body = Buf.new;
         $body.append: grpc-frame($payload);
         $body.append: grpc-trailer-frame(0);
-        self!write-body($ctx, $body, $text)
+        my $st = self!write-body($ctx, $body, $text);
+        self!record($method, 0, $start);
+        $st
     }
 
-    method !stream-response($ctx, Supply $events, Bool $text --> Status) {
+    method !stream-response($ctx, Supply $events, Bool $text, Str $method, Instant $start --> Status) {
         $ctx.status = 200;
         $ctx.content-type = $text ?? 'application/grpc-web-text+proto' !! 'application/grpc-web+proto';
         $ctx.header('grpc-accept-encoding', 'identity');
@@ -207,6 +280,8 @@ class GRPCWeb is export {
         my $end = Supplier.new;
         my Int $err-code = 0;
         my Str $err-message = '';
+        my Int $sent = 0;
+        my Bool $stopped = False;
         my $upstream;
 
         my &wrap = -> Blob $b {
@@ -218,19 +293,41 @@ class GRPCWeb is export {
             whenever $frames.Supply -> $b { emit $b }
             whenever $end.Supply -> $ignored {
                 emit wrap(grpc-trailer-frame($err-code, $err-message));
+                self!record($method, $err-code, $start);
+                self!record-stream-messages($method, $sent);
                 done;
             }
             $upstream = $events.tap(
                 -> $m {
-                    $frames.emit(wrap(grpc-frame(payload-blob($m))));
+                    unless $stopped {
+                        my Blob $b = payload-blob($m);
+                        if $!max-message-size > 0 && $b.bytes > $!max-message-size {
+                            $err-code = 8;
+                            $err-message = "response message of {$b.bytes} bytes exceeds max-message-size {$!max-message-size}";
+                            $stopped = True;
+                            $end.emit(True);
+                        }
+                        else {
+                            $sent++;
+                            $frames.emit(wrap(grpc-frame($b)));
+                        }
+                    }
                 },
-                done => { $end.emit(True) },
+                done => { $end.emit(True) unless $stopped },
                 quit => -> $e {
-                    $err-code = 13;
-                    $err-message = $e.message // 'stream error';
+                    if $e ~~ GRPCError {
+                        $err-code = $e.status;
+                        $err-message = $e.message;
+                    }
+                    else {
+                        $err-code = 13;
+                        $err-message = $e.message // 'stream error';
+                    }
                     $end.emit(True);
                 },
             );
+            # 同步 Supply 在 tap 期间就可能触发超限，此时 Tap 刚返回，需要手动关闭上游。
+            $upstream.close if $stopped && $upstream.defined;
         };
 
         # 客户端断开时关闭上游订阅，避免处理器流继续空转。
@@ -248,9 +345,23 @@ class GRPCWeb is export {
         Continue
     }
 
-    method !error-response($ctx, Int:D $code, Str $message, Bool $text --> Status) {
+    method !error-response($ctx, Int:D $code, Str $message, Bool $text, Str $method, Instant $start --> Status) {
         $ctx.header('grpc-status', $code.Str);
         $ctx.header('grpc-message', grpc-percent-encode($message)) if $message.chars;
-        self!write-body($ctx, grpc-trailer-frame($code, $message), $text)
+        my $st = self!write-body($ctx, grpc-trailer-frame($code, $message), $text);
+        self!record($method, $code, $start);
+        $st
+    }
+
+    # 记录 gRPC-Web 请求指标；未传 :metrics 时为空操作。
+    method !record(Str $method, Int $status, Instant $start --> Nil) {
+        return without $!metrics;
+        $!metrics.inc($!requests-metric, method => $method, status => $status.Str);
+        $!metrics.observe($!duration-metric, now - $start, method => $method);
+    }
+
+    method !record-stream-messages(Str $method, Int $count --> Nil) {
+        return unless $!metrics.defined && $count > 0;
+        $!metrics.inc($!stream-metric, method => $method, :by($count));
     }
 }
