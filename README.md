@@ -390,6 +390,7 @@ $app.add('GET', '/ws', -> $ctx {
 - `send-to($id, $text | $blob)`：定向发送，会话不存在返回 `False`。
 - `count(:$room)` / `connections` / `rooms` / `members(:$room)` / `session-id($session)`：统计与查询。
 - `WebSocketHub.new(default-room => 'lobby', metrics => $registry)`：可配置默认房间与指标；传入 `:metrics` 时维护 `firefly_ws_room_sessions{room}`。
+- 多实例：传入共享的 `:bus`（`FireFly::Bus`）后，房间广播会跨实例传播，见下文「多实例扩展」。默认会话 id 带节点前缀（`ws-<node-id>-<序号>`），避免多实例下 id 冲突。
 
 ### gRPC-Web（FireFly::GRPC::Web）
 
@@ -621,9 +622,31 @@ $app.add('GET', '/me', -> $ctx {
 ```
 
 - 新会话在响应时下发 `Set-Cookie`（`HttpOnly`、`SameSite=Lax`、`Path=/`、`Max-Age=ttl`），已有会话不重复下发。
-- `$ctx.attrs<session>` 是存储中的会话 Hash 引用，直接修改即持久化；`$ctx.attrs<session-id>` 为当前会话 id。
+- `$ctx.attrs<session>` 是本次请求的会话 Hash，直接修改即可；中间件在请求结束后写回存储，`$ctx.attrs<session-id>` 为当前会话 id。
 - `SessionStore`：`create` / `has` / `get`（读取即续期）/ `drop` / `elems`；超过 `max-sessions` 时淘汰最早过期的会话。
-- 会话只存在当前进程内，多进程或重启后需要替换为共享存储（如 Redis）。
+- 多进程部署时传入实现了 `SessionStorage` 的共享存储（如 Redis）：`load` 返回会话副本，`save` 在请求结束写回，跨实例共享状态。
+
+### 多实例扩展（FireFly::Bus）
+
+进程内状态（WebSocket 房间表、会话）默认只属于当前实例。`FireFly::Bus` 提供跨进程发布订阅的总线抽象，`WebSocketHub` 与会话存储都可在其上组合出多实例部署：
+
+```raku
+use FireFly::Bus;
+use FireFly::WebSocket::Hub;
+use FireFly::Session;
+
+# 单进程 / 测试：进程内总线；跨进程时换成 Redis / NATS 等 Bus 实现
+my $bus = MemoryBus.new;
+
+my $hub = WebSocketHub.new(bus => $bus, node-id => 'node-a');
+$app.intercept('Setup', session-middleware($shared-store));
+```
+
+- `Bus` 角色：`publish(channel, payload)` / `subscribe(channel, &handler)` / `unsubscribe(channel, token)` / `subscriber-count(channel)` / `close`。负载是字符串，FireFly 内部使用 JSON 信封（二进制以 base64 传输），外部后端可原样转发。
+- `MemoryBus`：进程内实现，仅用于单进程、测试或模拟多实例。处理器在 `publish` 调用线程中同步执行，应避免长时间阻塞。
+- `WebSocketHub.new(:$bus, :$node-id, :$channel-prefix)`：房间广播发布到 `firefly:ws:<room>`；消息带节点标识，发布节点直接投递本地成员且不会重复投递，其他实例只投递各自节点上的成员。`broadcast` 返回值仍是本节点接收者数量；`send-to` 只在当前节点查找会话。
+- 首次有成员加入房间时订阅频道，房间清空后退订，因此空闲房间不占用总线订阅。
+- 会话共享：实现 `SessionStorage`（`has` / `create` / `load` / `save` / `drop` / `ttl`）即可作为 `session-middleware` 的存储，`SessionStore` 是其进程内实现。
 
 ### Keep-Alive（FireFly::KeepAlive）
 

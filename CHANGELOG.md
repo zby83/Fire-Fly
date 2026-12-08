@@ -2,6 +2,27 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.6.0 — 多实例扩展：消息总线与会话共享
+
+### 新增
+
+- `FireFly::Bus`：跨进程发布订阅抽象（`publish` / `subscribe` / `unsubscribe` / `subscriber-count` / `close`），消息为字符串，便于 Redis / NATS 等后端原样转发。
+- `MemoryBus`：进程内实现，用于单进程、测试与模拟多实例。
+- `WebSocketHub` 支持多实例：`new(:$bus, :$node-id, :$channel-prefix)`；房间广播发布到 `firefly:ws:<room>`，其他实例投递给各自节点上的成员。消息带节点标识，发布节点只投递一次；`broadcast` 返回值仍为本节点接收者数量，`send-to` 保持节点内语义。
+- 房间订阅按需建立、清空即退订，空闲房间不占用总线订阅。
+- `SessionStorage` 角色：`has` / `create` / `load` / `save` / `drop` / `ttl`；`SessionStore` 实现该角色，`session-middleware` 的类型放宽为 `SessionStorage`，可传入 Redis 等共享存储。
+
+### 变更
+
+- 中间件改为从存储 `load` 会话副本并在请求结束后 `save` 写回；单进程行为不变，`SessionStore.get` 仍返回存储引用。
+- WebSocket 默认会话 id 带节点前缀（`ws-<node-id>-<序号>`），避免多实例下的 id 冲突，保证跨实例广播的 `except` 语义正确。
+- `META6.json` 新增 `FireFly::Bus`（无新增第三方依赖）。
+- 新增 `t/29-cluster`：内存总线、跨实例文本/二进制广播、跨实例排除与房间隔离、空房间退订与重新加入、`load`/`save` 语义、共享存储（含自定义 `SessionStorage` 实现）。
+
+### 兼容性
+
+- 既有构造与调用方式不变：未传 `:bus` 时 `WebSocketHub` 行为与 v1.5.0 一致；`SessionStore.new` 默认仍为进程内存储。新的会话写回语义对单进程使用方透明。
+
 ## v1.5.0 — GraphQL 工程化：查询限制与持久化查询
 
 ### 新增

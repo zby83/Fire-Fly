@@ -1,0 +1,211 @@
+use Test;
+use lib 'lib';
+
+use Cro::HTTP::Request;
+use FireFly::App;
+use FireFly::Bus;
+use FireFly::Session;
+use FireFly::WebSocket;
+use FireFly::WebSocket::Hub;
+
+# 多实例扩展：内存总线、跨实例房间广播、空房间退订、共享会话存储。
+
+sub mk-session(--> List) {
+    my $closed = Promise.new;
+    my $session = WebSocketSession.new(
+        messages => supply { },
+        on-close => $closed,
+    );
+    my $inbox = Channel.new;
+    $session.outgoing.tap: -> $m {
+        my $blob = await $m.body-blob;
+        $inbox.send: $m.is-text ?? $blob.decode('utf-8') !! $blob;
+    };
+    ($session, $inbox, $closed)
+}
+
+# 轮询取一条出站消息；超时返回 Nil。不用异步 receive，避免超时后遗留的
+# 接收者抢走后续消息。
+sub recv($inbox, :$timeout = 2 --> Any) {
+    my $deadline = now + $timeout;
+    while now < $deadline {
+        my $m = $inbox.poll;
+        return $m with $m;
+        sleep 0.01;
+    }
+    Nil
+}
+
+sub do-req($app, Str $method, Str $target, %headers = {}) {
+    my $req = Cro::HTTP::Request.new(
+        method => $method, target => $target, http-version => '1.1'
+    );
+    $req.append-header($_, %headers{$_}) for %headers.keys;
+    $app.handle($req)
+}
+
+sub sid($res --> Str) {
+    my $sc = $res.header('set-cookie');
+    return '' without $sc;
+    ($sc ~~ /'firefly.sid=' (<[0..9a..f]>+) /) ?? ~$0 !! ''
+}
+
+subtest '内存总线发布与订阅' => {
+    my $bus = MemoryBus.new;
+    my @got;
+
+    my $t1 = $bus.subscribe('demo', -> $m { @got.push("a=$m") });
+    my $t2 = $bus.subscribe('demo', -> $m { @got.push("b=$m") });
+    is $bus.subscriber-count('demo'), 2, '两个订阅者';
+    is $bus.subscriber-count('other'), 0, '其他频道无订阅者';
+
+    $bus.publish('demo', 'x');
+    is-deeply @got.sort.List, ('a=x', 'b=x'), '两个订阅者都收到';
+
+    $bus.unsubscribe('demo', $t1);
+    is $bus.subscriber-count('demo'), 1, '退订后只剩一个';
+    @got = ();
+    $bus.publish('demo', 'y');
+    is-deeply @got.List, ('b=y',), '退订者不再收到';
+
+    $bus.unsubscribe('demo', $t2);
+    is $bus.subscriber-count('demo'), 0, '全部退订后为空';
+    $bus.publish('demo', 'z');
+    is @got.elems, 1, '无订阅者时消息被丢弃';
+};
+
+subtest 'Hub 跨实例广播（文本与二进制）' => {
+    my $bus = MemoryBus.new;
+    my ($a, $a-in, $a-closed) = mk-session();
+    my ($b, $b-in, $b-closed) = mk-session();
+
+    my $hub1 = WebSocketHub.new(bus => $bus, node-id => 'n1');
+    my $hub2 = WebSocketHub.new(bus => $bus, node-id => 'n2');
+    $hub1.join($a, 'lobby');
+    $hub2.join($b, 'lobby');
+
+    is $hub1.broadcast('hi', room => 'lobby'), 1, '返回值只计本节点接收者';
+    is recv($a-in), 'hi', '本节点成员收到';
+    is recv($b-in), 'hi', '其他实例的成员收到';
+    is recv($a-in, timeout => 0.2), Nil, '本节点不重复投递';
+
+    my $blob = Blob.new(1, 2, 3);
+    is $hub1.broadcast($blob, room => 'lobby'), 1, '二进制广播返回本节点接收者数';
+    ok (recv($a-in)) ~~ Blob, '本节点收到二进制';
+    my $remote = recv($b-in);
+    ok $remote ~~ Blob, '其他实例收到二进制';
+    is-deeply $remote.List, (1, 2, 3), '二进制内容完整';
+};
+
+subtest '跨实例排除与房间隔离' => {
+    my $bus = MemoryBus.new;
+    my ($a, $a-in, $a-closed) = mk-session();
+    my ($b, $b-in, $b-closed) = mk-session();
+    my ($c, $c-in, $c-closed) = mk-session();
+
+    my $hub1 = WebSocketHub.new(bus => $bus, node-id => 'n1');
+    my $hub2 = WebSocketHub.new(bus => $bus, node-id => 'n2');
+    my $id-a = $hub1.join($a, 'chat');
+    $hub2.join($b, 'chat');
+    $hub2.join($c, 'other');
+
+    is $hub1.broadcast('yo', room => 'chat', except => $id-a), 0, '发送者被排除后本节点无接收者';
+    is recv($a-in, timeout => 0.2), Nil, '发送者收不到自己的广播';
+    is recv($b-in), 'yo', '其他实例的同房间成员收到';
+    is recv($c-in, timeout => 0.2), Nil, '其他房间成员收不到';
+};
+
+subtest '空房间退订与重新加入' => {
+    my $bus = MemoryBus.new;
+    my ($a, $a-in, $a-closed) = mk-session();
+    my ($b, $b-in, $b-closed) = mk-session();
+
+    my $hub1 = WebSocketHub.new(bus => $bus, node-id => 'n1');
+    my $hub2 = WebSocketHub.new(bus => $bus, node-id => 'n2');
+    $hub1.join($a, 'room');
+    $hub2.join($b, 'room');
+    is $bus.subscriber-count('firefly:ws:room'), 2, '两个实例各订阅一次';
+
+    $hub1.leave($a);
+    is $bus.subscriber-count('firefly:ws:room'), 1, '本节点空房间后退订';
+    $hub2.leave($b);
+    is $bus.subscriber-count('firefly:ws:room'), 0, '所有实例都退订';
+
+    my ($c, $c-in, $c-closed) = mk-session();
+    my ($d, $d-in, $d-closed) = mk-session();
+    $hub1.join($c, 'room');
+    $hub2.join($d, 'room');
+    is $bus.subscriber-count('firefly:ws:room'), 2, '重新加入后重新订阅';
+
+    $hub1.broadcast('again', room => 'room');
+    is recv($d-in), 'again', '重新订阅后跨实例仍可送达';
+    is recv($d-in, timeout => 0.2), Nil, '不重复投递';
+};
+
+subtest 'SessionStore 的 load/save 语义' => {
+    my $store = SessionStore.new(ttl => 60);
+    my $id = $store.create;
+
+    my %copy = $store.load($id);
+    %copy<user> = 'alice';
+    my $stored = $store.get($id);
+    nok $stored<user>:exists, 'load 返回副本，不会直接写入';
+
+    $store.save($id, %copy);
+    is $store.get($id)<user>, 'alice', 'save 写回存储';
+};
+
+# 测试用共享存储：仅实现 SessionStorage 接口
+class MapStore does SessionStorage {
+    has %!data;
+
+    method has(Str:D $id --> Bool) { %!data{$id}:exists }
+    method create(--> Str) {
+        my Str $id = (1 .. 32).map({ '0123456789abcdef'.comb.pick }).join;
+        %!data{$id} = %();
+        $id
+    }
+    method load(Str:D $id --> Hash) { (%!data{$id} // %()).clone }
+    method save(Str:D $id, %data --> Nil) { %!data{$id} = %data.clone }
+    method drop(Str:D $id --> Nil) { %!data{$id}:delete }
+    method ttl(--> Numeric) { 60 }
+}
+
+subtest '多个应用实例共享同一存储' => {
+    my $store = MapStore.new;
+
+    my $app1 = App.new;
+    $app1.intercept('Setup', session-middleware($store));
+    $app1.add('POST', '/login', -> $ctx { $ctx.attrs<session><user> = 'alice'; $ctx.text('ok') });
+    $app1.compile;
+
+    my $app2 = App.new;
+    $app2.intercept('Setup', session-middleware($store));
+    $app2.add('GET', '/me', -> $ctx { $ctx.text($ctx.attrs<session><user> // 'anonymous') });
+    $app2.compile;
+
+    my $r1 = do-req($app1, 'POST', '/login');
+    my $id = sid($r1);
+    ok $id.chars, '登录后下发会话 id';
+
+    my $r2 = do-req($app2, 'GET', '/me', %('cookie' => "firefly.sid=$id"));
+    is $r2.body.result, 'alice', '另一实例读取到同一会话';
+
+    # SessionStore 同样可直接作为共享存储传给多个中间件
+    my $mem = SessionStore.new(ttl => 60);
+    my $app3 = App.new;
+    $app3.intercept('Setup', session-middleware($mem));
+    $app3.add('POST', '/login', -> $ctx { $ctx.attrs<session><user> = 'bob'; $ctx.text('ok') });
+    $app3.compile;
+    my $app4 = App.new;
+    $app4.intercept('Setup', session-middleware($mem));
+    $app4.add('GET', '/me', -> $ctx { $ctx.text($ctx.attrs<session><user> // 'anonymous') });
+    $app4.compile;
+
+    my $r3 = do-req($app3, 'POST', '/login');
+    my $id3 = sid($r3);
+    my $r4 = do-req($app4, 'GET', '/me', %('cookie' => "firefly.sid=$id3"));
+    is $r4.body.result, 'bob', 'SessionStore 也可跨中间件实例共享';
+};
+
+done-testing;
