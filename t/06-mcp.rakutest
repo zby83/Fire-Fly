@@ -107,7 +107,7 @@ subtest 'prompts/get' => {
 
 # ---- Streamable HTTP 传输层 ----
 
-my $transport = MCPHTTPTransport.new(:$rpc, keepalive => 5);
+my $transport = MCPHTTPTransport.new(:$rpc, keepalive => 0.1);
 my $both = 'application/json, text/event-stream';
 
 sub mk-ctx(Str:D $method, :%headers, Str :$body = '', Str :$path = '/mcp') {
@@ -188,15 +188,17 @@ subtest 'GET 推送服务端消息' => {
 
     my @got;
     my $blob = $ctx.body;
-    # 第一帧是立即心跳，第二帧才是 send() 写入的消息
+    # 心跳与 send() 推送来自不同异步源，到达顺序不固定，等到两者都出现。
     react {
         whenever $blob -> $v {
             @got.push: $v ~~ Blob ?? $v.decode !! $v.Str;
-            done if @got.elems >= 2;
+            done if @got.first(*.contains(': keepalive')).defined
+                && @got.first(*.contains('notifications/progress')).defined;
         }
+        whenever Promise.in(10) { done }
     }
-    like @got[0], /': keepalive'/, '首帧心跳';
-    like @got[1], /'data: ' .* 'notifications/progress'/, '收到推送消息';
+    ok @got.first(*.contains(': keepalive')).defined, '收到心跳';
+    ok @got.first(*.contains('notifications/progress')).defined, '收到推送消息';
 };
 
 subtest 'GET 缺少 Accept → 406' => {
