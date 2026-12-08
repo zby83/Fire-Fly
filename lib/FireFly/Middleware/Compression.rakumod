@@ -4,7 +4,10 @@ use NativeCall;
 use Compress::Zlib::Raw;
 use FireFly::Status;
 
-my constant Z_OK = Compress::Zlib::Raw::Z_OK;
+my constant Z_OK         = Compress::Zlib::Raw::Z_OK;
+my constant Z_BUF_ERROR  = Compress::Zlib::Raw::Z_BUF_ERROR;
+my constant Z_STREAM_END = Compress::Zlib::Raw::Z_STREAM_END;
+my constant Z_NO_FLUSH   = Compress::Zlib::Raw::Z_NO_FLUSH;
 
 # 用 compress2 生成 zlib 流（2 字节头 + deflate 数据 + 4 字节 adler32），
 # 去掉头尾得到 raw deflate，再手工拼 gzip 头与 CRC32/ISIZE 尾部。
@@ -39,6 +42,60 @@ sub gzip-compress(Blob $data, Int :$level = 6 --> Blob) is export {
     $gz
 }
 
+# 解压 gzip 数据，供 gRPC-Web 等需要读取 gzip 消息的场景使用。
+# 非 Windows 环境交给系统 gzip：Cro 先加载系统 libz 后，Compress::Zlib::Raw
+# 自带的同名库会被动态链接器去重，inflate 系列调用会段错误（见 t/12 的历史处理）。
+sub gzip-decompress(Blob $data --> Blob) is export {
+    if $*DISTRO.is-win {
+        gzip-decompress-native($data)
+    }
+    else {
+        gzip-decompress-external($data)
+    }
+}
+
+my sub gzip-decompress-native(Blob $data --> Blob) {
+    my $strm = z_stream.new;
+    my $rc = inflateInit2($strm, 47);          # 自动识别 gzip/zlib 头
+    die "inflateInit2 failed: $rc" unless $rc == Z_OK;
+    $strm.set-input($data);
+
+    my $out = buf8.new;
+    my Int $chunk-size = 65536;
+    loop {
+        my $buf = buf8.allocate($chunk-size);
+        $strm.set-output($buf);
+        $rc = inflate($strm, Z_NO_FLUSH);
+        my Int $produced = $chunk-size - $strm.avail-out;
+        $out.append($buf.subbuf(0, $produced)) if $produced > 0;
+        last if $rc == Z_STREAM_END;
+        inflateEnd($strm) unless $rc == Z_OK || $rc == Z_BUF_ERROR;
+        die "inflate failed: $rc" unless $rc == Z_OK || $rc == Z_BUF_ERROR;
+        if $produced == 0 && $strm.avail-in == 0 {
+            inflateEnd($strm);
+            die 'truncated gzip stream';
+        }
+    }
+    inflateEnd($strm);
+    $out.Blob
+}
+
+my sub gzip-decompress-external(Blob $data --> Blob) {
+    my $tmp = $*TMPDIR.add("firefly-gunzip-{$*PID}-{(1_000_000 * rand).Int}.gz");
+    my $out;
+    my Str $err = '';
+    try {
+        $tmp.spurt($data);
+        my $proc = run 'gzip', '-dc', $tmp.Str, :out;
+        $out = $proc.out.slurp(:bin);
+        $err = "gzip -dc exited with {$proc.exitcode}" if $proc.exitcode != 0;
+        CATCH { default { $err = .message } }
+    }
+    try { $tmp.unlink if $tmp.e }
+    die "gzip decompress failed: {$err || 'no output'}" if $err.chars || !$out.defined;
+    $out
+}
+
 # 内容类型是否适合压缩
 sub compressible-type(Str $ct --> Bool) {
     my $base = $ct.split(';')[0].trim.lc;
@@ -53,7 +110,7 @@ sub compressible-type(Str $ct --> Bool) {
 }
 
 # 客户端是否接受 gzip（忽略 q 值等细节）
-sub accepts-gzip(Str $ae --> Bool) {
+sub accepts-gzip(Str $ae --> Bool) is export {
     return False unless $ae.chars;
     so $ae.split(',').map({ .split(';')[0].trim.lc }).first({ $_ eq 'gzip' || $_ eq '*' });
 }

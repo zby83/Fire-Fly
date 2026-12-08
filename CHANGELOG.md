@@ -2,6 +2,23 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.8.0 — gRPC-Web：deadline 传播与消息压缩
+
+### 新增
+
+- deadline 传播：解析 `grpc-timeout`（`H` / `M` / `S` / `m` / `u` / `n`，最多 8 位整数），把绝对截止时刻与秒数写入 `$ctx.attrs<grpc-deadline>`（`Instant`）/ `$ctx.attrs<grpc-timeout>`；请求到达时已过期或处理器同步执行期间超时返回 4（DEADLINE_EXCEEDED），服务端流到点截断并以 4 收尾；新增导出助手 `grpc-timeout-seconds`。
+- 消息压缩：请求按 `grpc-encoding` 解压带 `0x01` 标志的数据帧（当前支持 gzip，解压后按 `max-message-size` 校验）；响应按 `grpc-accept-encoding` 协商 gzip，设置 `grpc-encoding` 并给每条数据帧置 `0x01`；服务端统一声明 `grpc-accept-encoding: identity,gzip`。不支持的编码返回 12（UNIMPLEMENTED），gzip 解压失败返回 13。
+- `FireFly::Middleware::Compression` 新增 `gzip-decompress` 并导出 `accepts-gzip`：Linux 复用系统 `gzip -dc`（沿用 v0.12.3 规避原生 `inflate` 的做法），Windows 走原生 `inflate`。
+
+### 变更
+
+- `grpc-web-cors` 放行并暴露 `grpc-encoding` / `grpc-accept-encoding`。
+- `t/26` 扩展至 26 个子测试：`grpc-timeout` 单位换算、deadline 传播 / 过期 / 非法 / 流式截断、gzip 请求解压、二进制与 text 响应压缩、服务端流压缩、不支持的编码与坏 gzip。
+
+### 兼容性
+
+- 纯新增：未发送 `grpc-timeout` / `grpc-accept-encoding` 的客户端行为不变；此前被拒绝的压缩请求现在会正常解压处理。
+
 ## v1.7.0 — Redis 总线后端
 
 ### 新增

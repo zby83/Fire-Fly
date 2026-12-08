@@ -8,6 +8,7 @@ use FireFly::App;
 use FireFly::Context;
 use FireFly::GRPC::Web;
 use FireFly::Metrics;
+use FireFly::Middleware::Compression;
 use FireFly::Status;
 
 class FakeRequest {
@@ -15,9 +16,11 @@ class FakeRequest {
     method header($name) { %!h{$name.lc} }
 }
 
-sub make-ctx(Str:D $path, $body, Str :$ct = 'application/grpc-web+proto' --> Context) {
+sub make-ctx(Str:D $path, $body, Str :$ct = 'application/grpc-web+proto', :%headers --> Context) {
+    my %h = %(content-type => $ct);
+    %h{.key.lc} = .value.Str for %headers.pairs;
     my $ctx = Context.new(
-        request         => FakeRequest.new(h => %(content-type => $ct)),
+        request         => FakeRequest.new(h => %h),
         method          => 'POST',
         path            => $path,
         original-target => $path,
@@ -120,7 +123,7 @@ subtest '一元成功（二进制）' => {
     is $st, Continue, '返回 Continue';
     is $ctx.status, 200, 'HTTP 200';
     is $ctx.content-type, 'application/grpc-web+proto', 'content-type';
-    is $ctx.headers<grpc-accept-encoding>, 'identity', '声明 identity 编码';
+    is $ctx.headers<grpc-accept-encoding>, 'identity,gzip', '声明支持的编码';
 
     my @data = data-frames($ctx);
     is @data.elems, 1, '一条响应消息';
@@ -187,10 +190,6 @@ subtest '请求体校验' => {
     $h($multi);
     like trailer-text($multi), /'exactly one message, got 2'/, '一元请求不能带多条消息';
 
-    my $compressed = make-ctx('/demo.Echo/Echo', grpc-frame('a'.encode, :flag(0x01)));
-    $h($compressed);
-    like trailer-text($compressed), /'grpc-status: 12'/, '压缩消息不支持';
-
     my $trailer = make-ctx('/demo.Echo/Echo', grpc-trailer-frame(0));
     $h($trailer);
     like trailer-text($trailer), /'unexpected trailer frame'/, '请求中不接受 trailer 帧';
@@ -204,6 +203,174 @@ subtest '请求体校验' => {
     my $st = $h($wrong);
     is $st, Stop, '非 gRPC content-type 终止';
     is $wrong.status, 415, '415';
+};
+
+subtest 'grpc-timeout 单位换算' => {
+    my %units = '1H' => 3600, '2M' => 120, '3S' => 3, '4m' => 0.004,
+                '5u' => 0.000005, '6n' => 0.000000006,
+                '12345678m' => 12345.678;
+    for %units.kv -> $spec, $expect {
+        is-approx grpc-timeout-seconds($spec), $expect, "$spec 换算为秒";
+    }
+    nok grpc-timeout-seconds('abc').defined, '非数字返回 Nil';
+    nok grpc-timeout-seconds('12').defined, '缺少单位返回 Nil';
+    nok grpc-timeout-seconds('12X').defined, '未知单位返回 Nil';
+    nok grpc-timeout-seconds('123456789S').defined, '超过 8 位返回 Nil';
+};
+
+subtest 'grpc-timeout 传播' => {
+    my $g = GRPCWeb.new;
+    my %seen;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx {
+        %seen<timeout> = $ctx.attrs<grpc-timeout>;
+        %seen<deadline> = $ctx.attrs<grpc-deadline>;
+        $req
+    });
+    my $h = $g.handler;
+
+    my Instant $before = now;
+    for ('2S', '250m') -> $spec {
+        my $ctx = make-ctx('/demo.Echo/Echo', grpc-frame('x'.encode),
+                           headers => %(grpc-timeout => $spec));
+        $h($ctx);
+        like trailer-text($ctx), /'grpc-status: 0'/, "$spec 正常完成";
+        is-approx %seen<timeout>, grpc-timeout-seconds($spec), "$spec 暴露秒数";
+        ok %seen<deadline> ~~ Instant, "$spec 暴露 Instant 截止时刻";
+        ok %seen<deadline> >= $before, "$spec 截止时刻在未来";
+    }
+};
+
+subtest 'deadline 已过期' => {
+    my $g = GRPCWeb.new;
+    my Bool $called = False;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { $called = True; $req });
+    my $ctx = make-ctx('/demo.Echo/Echo', grpc-frame('x'.encode),
+                       headers => %(grpc-timeout => '0n'));
+    $g.handler()($ctx);
+    nok $called, '不调用处理器';
+    is $ctx.headers<grpc-status>, '4', '响应头 grpc-status=4';
+    like trailer-text($ctx), /'grpc-status: 4'/, 'trailer 状态 4';
+    like trailer-text($ctx), /'deadline exceeded'/, '说明原因';
+};
+
+subtest 'grpc-timeout 非法' => {
+    my $g = GRPCWeb.new;
+    my Bool $called = False;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { $called = True; $req });
+    my $ctx = make-ctx('/demo.Echo/Echo', grpc-frame('x'.encode),
+                       headers => %(grpc-timeout => 'abc'));
+    $g.handler()($ctx);
+    nok $called, '不调用处理器';
+    like trailer-text($ctx), /'grpc-status: 13'/, '非法超时返回 13';
+    like trailer-text($ctx), /'invalid grpc-timeout'/, '说明原因';
+};
+
+subtest '流式 deadline 截断' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Stream', -> Blob $req, $ctx {
+        supply { emit 'a'.encode; sleep 0.4; emit 'b'.encode }
+    });
+    my $ctx = make-ctx('/demo.Echo/Stream', grpc-frame(Buf.new),
+                       headers => %(grpc-timeout => '200m'));
+    $g.handler()($ctx);
+
+    my @frames = grpc-parse-frames(collect-body($ctx.body));
+    is @frames.grep({ ($_<flag> +& 0x80) == 0 }).map({ $_<data>.decode }).join(','),
+       'a', '到点后不再输出新消息';
+    is @frames.tail<flag>, 0x80, 'trailer 收尾';
+    like @frames.tail<data>.decode, /'grpc-status: 4'/, 'DEADLINE_EXCEEDED';
+    like @frames.tail<data>.decode, /'deadline exceeded'/, '说明原因';
+};
+
+subtest 'gzip 请求解压' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { $req });
+    my Blob $payload = 'hello grpc-web'.encode;
+    my $ctx = make-ctx('/demo.Echo/Echo',
+        grpc-frame(gzip-compress($payload), :flag(0x01)),
+        headers => %(grpc-encoding => 'gzip', grpc-accept-encoding => 'identity'));
+
+    $g.handler()($ctx);
+    my @data = data-frames($ctx);
+    is @data.elems, 1, '一条响应消息';
+    is @data[0]<data>.decode, 'hello grpc-web', '解压后交给处理器';
+    is @data[0]<flag> +& 0x01, 0, '客户端不接收 gzip 时不压缩响应';
+    nok ($ctx.headers<grpc-encoding>:exists), '响应无 grpc-encoding';
+    like trailer-text($ctx), /'grpc-status: 0'/, '成功 trailer';
+};
+
+subtest 'gzip 响应压缩（二进制）' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { 'pong'.encode });
+    my $ctx = make-ctx('/demo.Echo/Echo', grpc-frame('ping'.encode),
+                       headers => %(grpc-accept-encoding => 'gzip'));
+
+    $g.handler()($ctx);
+    is $ctx.headers<grpc-encoding>, 'gzip', '响应声明 gzip';
+    is $ctx.headers<grpc-accept-encoding>, 'identity,gzip', '声明支持编码';
+    my @data = data-frames($ctx);
+    is @data.elems, 1, '一条响应消息';
+    is @data[0]<flag> +& 0x01, 0x01, '数据帧置压缩标志';
+    is gzip-decompress(@data[0]<data>).decode, 'pong', '解压后负载一致';
+    like trailer-text($ctx), /'grpc-status: 0'/, '成功 trailer';
+};
+
+subtest 'gzip 响应压缩（text 模式）' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { 'pong'.encode });
+    my Str $req-body = encode-base64(grpc-frame('ping'.encode), :str);
+    my $ctx = make-ctx('/demo.Echo/Echo', $req-body, ct => 'application/grpc-web-text+proto',
+                       headers => %(grpc-accept-encoding => 'gzip'));
+
+    $g.handler()($ctx);
+    is $ctx.headers<grpc-encoding>, 'gzip', 'text 模式同样声明 gzip';
+    ok $ctx.body ~~ Str, '响应体为 base64 文本';
+    my @data = data-frames($ctx);
+    is @data[0]<flag> +& 0x01, 0x01, '压缩标志';
+    is gzip-decompress(@data[0]<data>).decode, 'pong', '解码并解压后一致';
+};
+
+subtest '服务端流 gzip 响应' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Stream', -> Blob $req, $ctx {
+        Supply.from-list(['one'.encode, 'two'.encode])
+    });
+    my $ctx = make-ctx('/demo.Echo/Stream', grpc-frame(Buf.new),
+                       headers => %(grpc-accept-encoding => 'gzip'));
+    $g.handler()($ctx);
+
+    my @frames = grpc-parse-frames(collect-body($ctx.body));
+    my @data = @frames.grep({ ($_<flag> +& 0x80) == 0 });
+    is @data.elems, 2, '两条消息';
+    is @data.map({ $_<flag> +& 0x01 }).unique.join(','), '1', '每条数据帧都压缩';
+    is gzip-decompress(@data[0]<data>).decode, 'one', '首条解压';
+    is gzip-decompress(@data[1]<data>).decode, 'two', '次条解压';
+    is @frames.tail<flag>, 0x80, 'trailer 帧不压缩';
+    like @frames.tail<data>.decode, /'grpc-status: 0'/, '成功 trailer';
+};
+
+subtest '压缩相关错误' => {
+    my $g = GRPCWeb.new;
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { $req });
+    my $h = $g.handler;
+
+    my $unsupported = make-ctx('/demo.Echo/Echo',
+        grpc-frame('a'.encode, :flag(0x01)), headers => %(grpc-encoding => 'deflate'));
+    $h($unsupported);
+    like trailer-text($unsupported), /'grpc-status: 12'/, '不支持的编码返回 12';
+    like trailer-text($unsupported), /'unsupported grpc-encoding: deflate'/, '说明编码';
+
+    my $no-enc = make-ctx('/demo.Echo/Echo', grpc-frame('a'.encode, :flag(0x01)));
+    $h($no-enc);
+    like trailer-text($no-enc), /'grpc-status: 12'/, '压缩帧缺少 grpc-encoding 返回 12';
+    like trailer-text($no-enc), /'compressed message without grpc-encoding'/, '说明原因';
+
+    my $bad = make-ctx('/demo.Echo/Echo',
+        grpc-frame(Buf.new(1, 2, 3), :flag(0x01)),
+        headers => %(grpc-encoding => 'gzip', grpc-accept-encoding => 'identity'));
+    $h($bad);
+    like trailer-text($bad), /'grpc-status: 13'/, '坏 gzip 返回 13';
+    like trailer-text($bad), /'gzip decompress failed'/, '说明原因';
 };
 
 subtest '服务端流' => {

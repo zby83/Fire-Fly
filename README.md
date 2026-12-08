@@ -412,12 +412,14 @@ $grpc.install($app);                  # 默认接管 POST /{*grpc-path}
 - 请求 `Content-Type` 接受 `application/grpc-web+proto`（二进制）与 `application/grpc-web-text+proto`（base64），`+proto` 可省略；其余类型返回 415。
 - 帧格式为 5 字节头（1 字节标志 + 4 字节大端长度）+ 负载；响应数据帧后追加 trailer 帧（标志 `0x80`），内含 `grpc-status` / `grpc-message`。
 - 一元处理器返回 `Blob`（或 `Str`，按 UTF-8 编码）；服务端流返回 `Supply`，逐条消息输出，正常结束或出错都会补上 trailer。
-- 错误码：处理器异常 13（INTERNAL），方法不存在 12（UNIMPLEMENTED），压缩消息与非法请求帧 13，超过 `max-message-size` 为 8（RESOURCE_EXHAUSTED）；gRPC 级错误仍使用 HTTP 200，状态在 trailer 中。
+- 错误码：处理器异常 13（INTERNAL），方法不存在 12（UNIMPLEMENTED），非法请求帧 13，超过 `max-message-size` 为 8（RESOURCE_EXHAUSTED），deadline 超时 4（DEADLINE_EXCEEDED）；gRPC 级错误仍使用 HTTP 200，状态在 trailer 中。
 - 处理器可抛出 `GRPCError.new(:status(5), :message('not found'))` 指定错误状态与消息，一元与流式都会沿用。
-- `GRPCWeb.new(:max-message-size(1_048_576))` 限制入站一元消息与服务端流单条消息大小；0 表示不限制。
+- `GRPCWeb.new(:max-message-size(1_048_576))` 限制入站一元消息与服务端流单条消息大小；0 表示不限制。压缩请求按解压后的消息大小计算。
+- 消息压缩：请求头 `grpc-encoding: gzip` 时，带 `0x01` 标志的数据帧按 gzip 解压；响应根据 `grpc-accept-encoding` 协商，客户端接受 gzip 时设置 `grpc-encoding: gzip` 并给每条数据帧置 `0x01`。服务端始终声明 `grpc-accept-encoding: identity,gzip`；不支持的编码返回 12，gzip 解压失败返回 13。Linux 上解压复用系统 `gzip`（与压缩中间件的测试路径一致），Windows 走原生 `inflate`。
+- deadline：请求头 `grpc-timeout`（`H`/`M`/`S`/`m`/`u`/`n`，最多 8 位整数）解析为截止时刻，写入 `$ctx.attrs<grpc-deadline>`（`Instant`）与 `$ctx.attrs<grpc-timeout>`（秒）；请求到达时已过期、或处理器同步执行期间超时返回 4，服务端流到点截断并以 4 收尾。格式非法返回 13；`grpc-timeout-seconds` 助手可用于自行解析。
 - 传入 `:metrics($registry)` 后记录 `firefly_grpc_requests_total{method,status}`、`firefly_grpc_request_duration_seconds{method}`、`firefly_grpc_stream_messages_total{method}`。
 - `install($app, :prefix('/grpc'))` 可把路由收窄到 `/grpc/...`，避免默认的 `POST /{*grpc-path}` 接管全部 POST。
-- 浏览器场景用 `grpc-web-cors` 预设替代手写 CORS：放行 `content-type` / `x-grpc-web` / `x-user-agent` / `grpc-timeout`，并暴露 `grpc-status` / `grpc-message` / `grpc-status-details-bin`。
+- 浏览器场景用 `grpc-web-cors` 预设替代手写 CORS：放行 `content-type` / `x-grpc-web` / `x-user-agent` / `grpc-timeout` / `grpc-encoding` / `grpc-accept-encoding`，并暴露 `grpc-status` / `grpc-message` / `grpc-status-details-bin` / `grpc-encoding` / `grpc-accept-encoding`。
 
 ```raku
 use FireFly::GRPC::Web;
@@ -429,7 +431,7 @@ $grpc.install($app, prefix => '/grpc');
 $app.intercept('Setup', grpc-web-cors(origins => ('https://example.com',)));
 ```
 
-- 帧助手 `grpc-frame` / `grpc-trailer-frame` / `grpc-parse-frames` 可直接用于网关或测试；浏览器演示见 `examples/public/grpc.html`。
+- 帧助手 `grpc-frame` / `grpc-trailer-frame` / `grpc-parse-frames` 与 `grpc-timeout-seconds` 可直接用于网关或测试；浏览器演示见 `examples/public/grpc.html`。
 
 ### GraphQL（FireFly::GraphQL）
 
@@ -926,7 +928,7 @@ CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-late
 
 ## 限制（v1 明确不做）
 
-- 无原生 gRPC / Protobuf 支持；gRPC-Web 仅按原始字节透传，不做消息压缩与 deadline 传播。GraphQL 经 `FireFly::GraphQL` 适配，不支持 subscription（长连接推送请用 SSE / WebSocket）。
+- 无原生 gRPC / Protobuf 支持；gRPC-Web 仅按原始字节透传（消息压缩仅支持 gzip，不解析 protobuf 内容）。GraphQL 经 `FireFly::GraphQL` 适配，不支持 subscription（长连接推送请用 SSE / WebSocket）。
 - 路由器仅段匹配 + 约束白名单，不支持运行时正则。
 - WebSocket 房间/广播由可选模块 `FireFly::WebSocket::Hub` 提供；单进程默认内存实现，多实例可通过 `FireFly::Bus::Redis`（Redis Pub/Sub）跨进程传播。
 - 会话存储在进程内存中，多进程/重启不共享；需要分布式会话请替换存储实现。

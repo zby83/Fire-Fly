@@ -5,6 +5,7 @@ use FireFly::Status;
 use FireFly::Context;
 use FireFly::Metrics;
 use FireFly::Middleware::CORS;
+use FireFly::Middleware::Compression;
 
 # 帧解析失败（请求体截断、长度非法等）
 class X::FireFly::GRPC is Exception is export {
@@ -26,11 +27,11 @@ class GRPCError is Exception is export {
     method message(--> Str) { $!grpc-message }
 }
 
-# 浏览器场景的 CORS 预设：放行 gRPC-Web 请求头，并暴露 trailer 相关响应头。
+# 浏览器场景的 CORS 预设：放行 gRPC-Web 请求头，并暴露 trailer 与编码协商响应头。
 sub grpc-web-cors(
     :@origins = ('*',),
     :@methods = <GET HEAD POST OPTIONS>,
-    :@headers = <content-type x-grpc-web x-user-agent grpc-timeout>,
+    :@headers = <content-type x-grpc-web x-user-agent grpc-timeout grpc-encoding grpc-accept-encoding>,
     :$credentials = False,
     Int :$max-age = 86400,
     --> Callable
@@ -41,7 +42,7 @@ sub grpc-web-cors(
         :@headers,
         :$credentials,
         :$max-age,
-        expose-headers => <grpc-status grpc-message grpc-status-details-bin>,
+        expose-headers => <grpc-status grpc-message grpc-status-details-bin grpc-encoding grpc-accept-encoding>,
     )
 }
 
@@ -98,6 +99,28 @@ sub grpc-trailer-frame(Int $status, Str $message = '' --> Blob) is export {
     my Str $text = "grpc-status: $status\r\n";
     $text ~= 'grpc-message: ' ~ grpc-percent-encode($message) ~ "\r\n" if $message.chars;
     grpc-frame($text.encode('utf-8'), :flag(0x80))
+}
+
+# 服务端支持的 grpc-encoding；响应始终声明，供客户端判断能否压缩请求。
+my constant GRPC-ACCEPT-ENCODING = 'identity,gzip';
+
+# 解析 grpc-timeout：1~8 位整数 + 单位（H/M/S/m/u/n），返回秒数；格式非法返回 Nil。
+sub grpc-timeout-seconds(Str:D $v) is export {
+    return Nil unless $v ~~ /^ (\d ** 1..8) (<[HMSmun]>) $/;
+    my $n = +$0;
+    given ~$1 {
+        when 'H' { $n * 3600 }
+        when 'M' { $n * 60 }
+        when 'S' { $n }
+        when 'm' { $n / 1_000 }
+        when 'u' { $n / 1_000_000 }
+        when 'n' { $n / 1_000_000_000 }
+    }
+}
+
+# 请求 grpc-encoding 是否可接受（空值等价 identity）。
+my sub grpc-encoding-ok(Str $enc --> Bool) {
+    !$enc.chars || $enc eq 'identity' || $enc eq 'gzip'
 }
 
 my sub payload-blob($v --> Blob) {
@@ -181,6 +204,22 @@ class GRPCWeb is export {
             return Stop;
         }
 
+        # deadline 传播：解析 grpc-timeout，写入 ctx.attrs 供处理器读取；已过期直接返回 4。
+        my Str $timeout-hdr = $ctx.request-header('grpc-timeout').trim;
+        my Instant $deadline;
+        if $timeout-hdr.chars {
+            my $secs = grpc-timeout-seconds($timeout-hdr);
+            return self!error-response($ctx, 13, "invalid grpc-timeout header: $timeout-hdr",
+                                       $text, $method-path, $start)
+                without $secs;
+            $ctx.attrs<grpc-timeout> = $secs;
+            $deadline = now + $secs;
+            $ctx.attrs<grpc-deadline> = $deadline;
+            if now >= $deadline {
+                return self!error-response($ctx, 4, 'deadline exceeded', $text, $method-path, $start);
+            }
+        }
+
         my $raw = $ctx.request-body // Buf.new;
         $raw = $raw.encode('utf-8') if $raw ~~ Str;
 
@@ -217,8 +256,34 @@ class GRPCWeb is export {
 
         return self!error-response($ctx, 13, 'unexpected trailer frame in request', $text, $method-path, $start)
             if @frames.first({ (($_<flag> +& 0x80) != 0) });
-        return self!error-response($ctx, 12, 'compressed messages are not supported', $text, $method-path, $start)
-            if @frames.first({ (($_<flag> +& 0x01) != 0) });
+
+        # 消息压缩：按请求 grpc-encoding 解压置了 0x01 标志的数据帧。
+        my Str $encoding = $ctx.request-header('grpc-encoding').trim.lc;
+        unless grpc-encoding-ok($encoding) {
+            return self!error-response($ctx, 12, "unsupported grpc-encoding: $encoding",
+                                       $text, $method-path, $start);
+        }
+        my Bool $has-compressed = so @frames.first({ (($_<flag> +& 0x01) != 0) });
+        if $has-compressed {
+            if $encoding ne 'gzip' {
+                return self!error-response($ctx, 12, 'compressed message without grpc-encoding: gzip',
+                                           $text, $method-path, $start);
+            }
+            my @decoded;
+            my $dec-err;
+            try {
+                @decoded = @frames.map({
+                    (($_<flag> +& 0x01) != 0)
+                        ?? %( flag => ($_<flag> +& 0x80), data => gzip-decompress($_<data>) )
+                        !! $_
+                }).List;
+                CATCH { default { $dec-err = $_ } }
+            }
+            return self!error-response($ctx, 13, 'gzip decompress failed: ' ~ $dec-err.message,
+                                       $text, $method-path, $start)
+                with $dec-err;
+            @frames = @decoded;
+        }
 
         my @data = @frames.grep({ (($_<flag> +& 0x80) == 0) }).List;
         unless @data.elems == 1 {
@@ -252,29 +317,41 @@ class GRPCWeb is export {
                                        $method-path, $start);
         }
 
+        # 处理器同步执行期间可能已越过截止时刻。
+        if $deadline.defined && now > $deadline {
+            return self!error-response($ctx, 4, 'deadline exceeded', $text, $method-path, $start);
+        }
+
+        # 响应压缩协商：客户端声明接受 gzip 时压缩数据帧。
+        my Bool $gzip = accepts-gzip($ctx.request-header('grpc-accept-encoding'));
+
         given $result {
-            when Supply { return self!stream-response($ctx, $_, $text, $method-path, $start) }
-            when Blob   { return self!unary-response($ctx, $_, $text, $method-path, $start) }
-            when Str    { return self!unary-response($ctx, $_.encode('utf-8'), $text, $method-path, $start) }
+            when Supply { return self!stream-response($ctx, $_, $text, $gzip, $deadline, $method-path, $start) }
+            when Blob   { return self!unary-response($ctx, $_, $text, $gzip, $method-path, $start) }
+            when Str    { return self!unary-response($ctx, $_.encode('utf-8'), $text, $gzip, $method-path, $start) }
         }
 
         self!error-response($ctx, 13,
             'handler returned an unsupported value (expected Blob or Supply)', $text, $method-path, $start);
     }
 
-    method !unary-response($ctx, Blob $payload, Bool $text, Str $method, Instant $start --> Status) {
+    method !unary-response($ctx, Blob $payload, Bool $text, Bool $gzip, Str $method,
+                           Instant $start --> Status) {
+        my Blob $wire = $gzip ?? gzip-compress($payload) !! $payload;
         my Buf $body = Buf.new;
-        $body.append: grpc-frame($payload);
+        $body.append: grpc-frame($wire, :flag($gzip ?? 0x01 !! 0));
         $body.append: grpc-trailer-frame(0);
-        my $st = self!write-body($ctx, $body, $text);
+        my $st = self!write-body($ctx, $body, $text, :encoding($gzip ?? 'gzip' !! ''));
         self!record($method, 0, $start);
         $st
     }
 
-    method !stream-response($ctx, Supply $events, Bool $text, Str $method, Instant $start --> Status) {
+    method !stream-response($ctx, Supply $events, Bool $text, Bool $gzip, Instant $deadline, Str $method,
+                            Instant $start --> Status) {
         $ctx.status = 200;
         $ctx.content-type = $text ?? 'application/grpc-web-text+proto' !! 'application/grpc-web+proto';
-        $ctx.header('grpc-accept-encoding', 'identity');
+        $ctx.header('grpc-accept-encoding', GRPC-ACCEPT-ENCODING);
+        $ctx.header('grpc-encoding', 'gzip') if $gzip;
 
         my $frames = Supplier.new;
         my $end = Supplier.new;
@@ -300,21 +377,37 @@ class GRPCWeb is export {
             $upstream = $events.tap(
                 -> $m {
                     unless $stopped {
-                        my Blob $b = payload-blob($m);
-                        if $!max-message-size > 0 && $b.bytes > $!max-message-size {
-                            $err-code = 8;
-                            $err-message = "response message of {$b.bytes} bytes exceeds max-message-size {$!max-message-size}";
+                        # 到点截断：不再输出新消息，以 DEADLINE_EXCEEDED 收尾。
+                        if $deadline.defined && now > $deadline {
                             $stopped = True;
+                            $err-code = 4;
+                            $err-message = 'deadline exceeded';
                             $end.emit(True);
                         }
                         else {
-                            $sent++;
-                            $frames.emit(wrap(grpc-frame($b)));
+                            my Blob $b = payload-blob($m);
+                            if $!max-message-size > 0 && $b.bytes > $!max-message-size {
+                                $err-code = 8;
+                                $err-message = "response message of {$b.bytes} bytes exceeds max-message-size {$!max-message-size}";
+                                $stopped = True;
+                                $end.emit(True);
+                            }
+                            else {
+                                $sent++;
+                                my Blob $wire = $gzip ?? gzip-compress($b) !! $b;
+                                $frames.emit(wrap(grpc-frame($wire, :flag($gzip ?? 0x01 !! 0))));
+                            }
                         }
                     }
                 },
-                done => { $end.emit(True) unless $stopped },
+                done => {
+                    unless $stopped {
+                        $stopped = True;
+                        $end.emit(True);
+                    }
+                },
                 quit => -> $e {
+                    $stopped = True;
                     if $e ~~ GRPCError {
                         $err-code = $e.status;
                         $err-message = $e.message;
@@ -326,8 +419,21 @@ class GRPCWeb is export {
                     $end.emit(True);
                 },
             );
-            # 同步 Supply 在 tap 期间就可能触发超限，此时 Tap 刚返回，需要手动关闭上游。
+            # 同步 Supply 在 tap 期间就可能触发超限/超时，此时 Tap 刚返回，需要手动关闭上游。
             $upstream.close if $stopped && $upstream.defined;
+
+            # 上游长时间不发射时，也要在截止时刻结束流。
+            if $deadline.defined {
+                whenever Promise.in(max(0, $deadline - now)) -> $ignored {
+                    unless $stopped {
+                        $stopped = True;
+                        $err-code = 4;
+                        $err-message = 'deadline exceeded';
+                        $upstream.close if $upstream.defined;
+                        $end.emit(True);
+                    }
+                }
+            }
         };
 
         # 客户端断开时关闭上游订阅，避免处理器流继续空转。
@@ -337,10 +443,11 @@ class GRPCWeb is export {
         Continue
     }
 
-    method !write-body($ctx, Blob $body, Bool $text --> Status) {
+    method !write-body($ctx, Blob $body, Bool $text, Str :$encoding = '' --> Status) {
         $ctx.status = 200;
         $ctx.content-type = $text ?? 'application/grpc-web-text+proto' !! 'application/grpc-web+proto';
-        $ctx.header('grpc-accept-encoding', 'identity');
+        $ctx.header('grpc-accept-encoding', GRPC-ACCEPT-ENCODING);
+        $ctx.header('grpc-encoding', $encoding) if $encoding.chars;
         $ctx.body = $text ?? encode-base64($body, :str) !! $body;
         Continue
     }
