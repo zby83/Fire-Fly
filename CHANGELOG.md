@@ -2,6 +2,20 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.1.5 — WebSocket 基准
+
+### 新增
+
+- `bench/ws.raku`：自启 WebSocket 回显服务，多客户端并发按 RTT 统计吞吐、带宽与延迟分位，支持文本/二进制帧与负载大小参数，结束时打印 `firefly_ws_*` 指标。
+
+### 文档
+
+- README 新增「WebSocket 基准」章节；ROADMAP 补充该脚本说明。
+
+### 兼容性
+
+- 仅新增脚本与文档，库代码与 API 不变。
+
 ## v1.1.4 — 发布身份改用 zef
 
 ### 修复

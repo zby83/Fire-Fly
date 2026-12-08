@@ -672,6 +672,20 @@ raku -Ilib bench\grpc-web.raku --text      # base64 文本模式
 - 结束时的 `firefly_grpc_requests_total` / `firefly_grpc_stream_messages_total` 应与客户端统计一致，可用于校验指标记录路径。
 - text 模式服务端逐帧 base64，`decode-base64` 在纯 Raku 下约 20ms/次，吞吐显著低于二进制模式，这是 Base64 实现开销而非协议本身。
 
+## WebSocket 基准
+
+[bench/ws.raku](bench/ws.raku) 在同一个进程里起一个 WebSocket 回显服务，多客户端并发按往返时延（RTT）统计吞吐与延迟分位，结束时打印服务端 WebSocket 指标：
+
+```powershell
+raku -Ilib bench\ws.raku --duration=10 --clients=4
+raku -Ilib bench\ws.raku --binary --payload-size=1024 --clients=8
+```
+
+- 服务端 `GET /ws` 原样回显文本/二进制消息；每个客户端连接内串行发送并等待回显，统计 `msg/s`、带宽与 RTT 分位。
+- `--payload-size` 调整单条消息字节数，`--binary` 切换二进制帧（默认文本帧）。
+- 等待回显带 5 秒超时，超时或发送失败计为错误并自动重连；`connections` / `reconnects` 可观察重连情况。
+- 结束时的 `firefly_ws_connections` / `firefly_ws_messages_total{direction}` 应与客户端统计一致，可用于校验指标记录路径。本机参考：4 客户端、2 秒，约 0.9k~1.0k 往返/s，p99 约 23ms。
+
 ## 长稳测试
 
 [bench/soak.raku](bench/soak.raku) 在同一个进程里起一个 FireFly 服务，并并发跑三类长连接客户端，用来观察持续收发、断线重连与指标回落：
