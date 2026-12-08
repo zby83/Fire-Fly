@@ -3,6 +3,7 @@ unit module MyApp;
 use JSON::Fast;
 use FireFly::App;
 use FireFly::GRPC::Web;
+use FireFly::GraphQL;
 use FireFly::Metrics;
 use FireFly::Middleware::Compression;
 use FireFly::Middleware::Metrics;
@@ -39,6 +40,7 @@ sub app is export {
     <li><a href="/static/index.html">/static/index.html</a></li>
     <li><a href="/static/ws.html">/static/ws.html（WebSocket 广播演示）</a></li>
     <li><a href="/static/grpc.html">/static/grpc.html（gRPC-Web 一元与流式演示）</a></li>
+    <li><code>POST /graphql</code>（GraphQL：hello / user / bump）</li>
     <li><a href="/metrics">/metrics</a></li>
   </ul>
 </body>
@@ -80,6 +82,31 @@ HTML
         Supply.interval(0.15).map(-> $i { "tick {$i + 1}".encode }).head(5)
     });
     $grpc.install($app, prefix => '/grpc');
+
+    # GraphQL：SDL 描述 schema，解析器按具名参数接收字段参数
+    my $counter = 0;
+    my Str $schema = q:to/SDL/;
+type Query {
+    hello(name: String!): String
+    user(id: ID!): User
+}
+type User { id: ID!, name: String! }
+type Mutation { bump: Int! }
+SDL
+
+    my $gql = GraphQLService.new(
+        :$schema,
+        resolvers => %(
+            Query => %(
+                hello => sub (:$name) { "Hello $name" },
+                user  => sub (:$id) { %( id => $id, name => 'Ada' ) },
+            ),
+            Mutation => %(
+                bump => sub { ++$counter },
+            ),
+        ),
+    );
+    $gql.install($app, path => '/graphql');
 
     # 静态文件：public 目录相对本模块定位，不依赖启动时的工作目录
     $app.add('GET', '/static/{*path}', static-files(root => $public.Str));

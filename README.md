@@ -7,7 +7,7 @@
   </picture>
 </p>
 
-基于 Cro::HTTP 的小型 FireFly 框架：段匹配路由 + 洋葱中间件 + JSON-RPC 2.0 / MCP / SSE / WebSocket / gRPC-Web，内置静态文件、CORS 与 gzip 压缩。
+基于 Cro::HTTP 的小型 FireFly 框架：段匹配路由 + 洋葱中间件 + JSON-RPC 2.0 / MCP / SSE / WebSocket / gRPC-Web / GraphQL，内置静态文件、CORS 与 gzip 压缩。
 
 后续计划见 [ROADMAP.md](ROADMAP.md)。
 
@@ -78,11 +78,11 @@ raku -Ilib bin\myapp --port=3000
 raku -I<fire-fly 仓库>\lib -Ilib bin\myapp --port=3000
 ```
 
-要求：Rakudo（MoarVM）+ Cro::HTTP + Cro::WebSocket + JSON::Fast + Compress::Zlib::Raw。
+要求：Rakudo（MoarVM）+ Cro::HTTP + Cro::WebSocket + JSON::Fast + Compress::Zlib::Raw + GraphQL。
 
 ## 示例
 
-仓库自带一个可直接运行的示例应用 [examples/MyApp.rakumod](examples/MyApp.rakumod)，演示路由、JSON、表单、会话、中间件、静态文件、指标端点、WebSocket 广播与 gRPC-Web：
+仓库自带一个可直接运行的示例应用 [examples/MyApp.rakumod](examples/MyApp.rakumod)，演示路由、JSON、表单、会话、中间件、静态文件、指标端点、WebSocket 广播、gRPC-Web 与 GraphQL：
 
 ```powershell
 raku -Ilib -Iexamples bin\firefly --port=3000 MyApp
@@ -103,6 +103,7 @@ raku -Ilib -Iexamples bin\firefly --port=3000 MyApp
 | `GET /static/grpc.html` | gRPC-Web 演示页（手写帧头的一元回显与服务端流） |
 | `POST /grpc/demo.Echo/Echo` | gRPC-Web 一元回显（原始字节透传） |
 | `POST /grpc/demo.Echo/Stream` | gRPC-Web 服务端流（每 150ms 一条，共 5 条） |
+| `GET/POST /graphql` | GraphQL 端点（GET 仅查询，POST 支持查询与变更） |
 | `GET /ws` | WebSocket 升级端点，文本消息以 JSON 广播给同房间连接（`?room=名称`，默认 `default`） |
 | `GET /ws/clients` | 当前 WebSocket 连接数与房间列表（JSON） |
 | `GET /metrics` | Prometheus 文本格式指标 |
@@ -428,6 +429,43 @@ $app.intercept('Setup', grpc-web-cors(origins => ('https://example.com',)));
 ```
 
 - 帧助手 `grpc-frame` / `grpc-trailer-frame` / `grpc-parse-frames` 可直接用于网关或测试；浏览器演示见 `examples/public/grpc.html`。
+
+### GraphQL（FireFly::GraphQL）
+
+基于 [GraphQL](https://raku.land/zef:jaguarv/GraphQL) 模块（`GraphQL:ver<0.6.2+>`，随 FireFly 一起安装）的 HTTP 适配，schema 用 SDL 字符串或文件描述：
+
+```raku
+use FireFly::GraphQL;
+
+my $gql = GraphQLService.new(
+    schema    => q:to/SDL/,
+        type Query { hello(name: String!): String, user(id: ID!): User }
+        type User { id: ID!, name: String! }
+        type Mutation { bump: Int! }
+        SDL
+    resolvers => %(
+        Query => %(
+            hello => sub (:$name) { "Hello $name" },     # 解析器用具名参数
+            user  => sub (:$id) { %( id => $id, name => 'Ada' ) },
+        ),
+        Mutation => %(
+            bump => sub { ++$counter },
+        ),
+    ),
+);
+
+$gql.install($app);                       # POST /graphql，默认同时注册 GET /graphql
+$app.add('POST', '/api/graphql', $gql.handler);   # 也可自行挂载
+```
+
+- POST 支持 `application/json`（`{query, variables, operationName}`）与 `application/graphql`（请求体即查询原文）；其他类型返回 415。
+- GET 从 `?query=&variables=<JSON>&operationName=` 读取；仅允许 `query` 操作，遇到 mutation / subscription 返回 405 + `Allow: POST`。
+- `allow-get => False` 时只注册 POST，GET 与其他方法统一 405。
+- 请求校验失败（缺 `query`、JSON 非法、`variables` 不是对象等）返回 400，body 为 `{"errors":[{"message":...}]}`；执行阶段的 GraphQL 错误同样以 HTTP 200 返回，错误明细在 `errors` 中。
+- 解析器按 GraphQL 模块约定接收具名参数（如 `sub (:$name)`），不能用 `*%args` 捕获。
+- `GraphQLService.new(:schema-file('schema.graphql'))` 从文件载入 SDL，与 `:schema` 二选一。
+- `GraphQL::Schema` 内部保存 errors / session 状态，适配层用锁串行执行以规避并发串扰；高并发场景建议按 schema 分实例部署或在外层做限流。
+- `$gql.schema` 可拿到底层 `GraphQL::Schema`，便于测试或二次扩展。
 
 ### 指标（FireFly::Metrics）
 
@@ -799,7 +837,7 @@ CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-late
 
 ## 限制（v1 明确不做）
 
-- 无原生 gRPC / GraphQL / Protobuf 支持；gRPC-Web 仅按原始字节透传，不做消息压缩与 deadline 传播。
+- 无原生 gRPC / Protobuf 支持；gRPC-Web 仅按原始字节透传，不做消息压缩与 deadline 传播。GraphQL 经 `FireFly::GraphQL` 适配，不支持 subscription（长连接推送请用 SSE / WebSocket）。
 - 路由器仅段匹配 + 约束白名单，不支持运行时正则。
 - WebSocket 房间/广播由可选模块 `FireFly::WebSocket::Hub` 提供，限于单进程内存；多实例需接入外部消息总线。
 - 会话存储在进程内存中，多进程/重启不共享；需要分布式会话请替换存储实现。

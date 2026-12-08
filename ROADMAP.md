@@ -49,7 +49,7 @@
 ### P2 延后（v1.1+，按需）
 
 - gRPC-Web（一元 + 服务端流）：已完成（v1.1.0，`FireFly::GRPC::Web`、`t/26`）；v1.1.1 补齐消息大小上限、`GRPCError`、指标与 `grpc-web-cors` 预设；`bench/grpc-web.raku` 覆盖一元与流的吞吐、延迟分位及服务端指标校验。
-- GraphQL 可选适配（先验证 `GraphQL:ver<0.6.2>` 可维护性）；顺延至 v1.4.0。
+- GraphQL 可选适配：已完成（v1.4.0，`FireFly::GraphQL`、`t/28`）；验证 `GraphQL:ver<0.6.2+>`（需 `Text::Wrap`）可用，按模块封装 POST / GET、变量与操作名、请求校验与错误语义，执行加锁规避模块内部状态串扰。
 - 模板、静态站点等非核心能力：保持不做。
 
 ## 三、版本节奏
@@ -72,7 +72,7 @@
 | v1.1.5 | 已完成：WebSocket 基准（2026-12-08） | `bench/ws.raku` 覆盖文本/二进制回显的吞吐、带宽、RTT 分位与指标校验 |
 | v1.2.0 | 已完成：MCP 2025-06-18（2026-12-08） | `completion/complete` 与 `completions` 能力、工具 `outputSchema` / `structuredContent`、`elicitation`（HTTP SSE 下发 / WS 文本帧、客户端 POST 回执）；`t/06`、`t/19`、`t/22` |
 | v1.3.0 | 已完成：WebSocket 房间与广播（2026-12-08） | `WebSocketHub`：房间聚合、广播/排除/定向、二进制、关闭自动清理、`firefly_ws_room_sessions` 指标；示例 `/ws?room=`；`t/27` |
-| v1.4.0 | 可选协议 | GraphQL 适配（按实际需求触发） |
+| v1.4.0 | 已完成：GraphQL 适配（2026-12-08） | `FireFly::GraphQL`：SDL 字符串 / 文件、POST JSON 与 `application/graphql`、GET 查询（可关闭）、变量与 operationName、400/405/415 语义、执行加锁；示例 `/graphql`；`t/28` |
 
 ## 四、需要拍板的决策
 

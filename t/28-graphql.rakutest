@@ -1,0 +1,228 @@
+use Test;
+use lib 'lib';
+
+use JSON::Fast;
+use Cro::HTTP::Client;
+use Cro::HTTP::Server;
+use FireFly::App;
+use FireFly::Context;
+use FireFly::GraphQL;
+use FireFly::Status;
+
+class FakeRequest {
+    has %.h;
+    method header($name) { %!h{$name.lc} }
+}
+
+my Str $sdl = q:to/SDL/;
+type Query {
+  hello(name: String): String
+  user(id: Int!): User
+}
+
+type User {
+  id: Int
+  name: String
+}
+
+type Mutation {
+  bump(n: Int!): Int
+}
+SDL
+
+my %resolvers = %(
+    Query    => %(
+        hello => sub (:$name) { 'Hello ' ~ ($name // 'World') },
+        user  => sub (:$id) { %(id => $id, name => "User$id") },
+    ),
+    Mutation => %(
+        bump => sub (:$n) { $n + 1 },
+    ),
+);
+
+sub make-service(Bool :$allow-get = True --> GraphQLService) {
+    GraphQLService.new(schema => $sdl, resolvers => %resolvers, :$allow-get);
+}
+
+sub post-ctx($body, Str :$ct = 'application/json', :%extra-headers --> Context) {
+    my %h = %(content-type => $ct);
+    %h{$_.key.lc} = $_.value.Str for %extra-headers.pairs;
+    Context.new(
+        request         => FakeRequest.new(h => %h),
+        method          => 'POST',
+        path            => '/graphql',
+        original-target => '/graphql',
+        request-body    => ($body ~~ Str ?? $body.encode('utf-8') !! $body),
+    );
+}
+
+sub get-ctx(Str:D $target, :%headers --> Context) {
+    my %h = %headers.pairs.map({ .key.lc => .value.Str });
+    Context.new(
+        request         => FakeRequest.new(h => %h),
+        method          => 'GET',
+        path            => '/graphql',
+        original-target => $target,
+        request-body    => Buf.new,
+    );
+}
+
+sub payload(Context $c) { from-json($c.body) }
+
+# 测试用百分号编码（= 仅依赖 URL 安全字符）
+sub enc(Str:D $s --> Str) {
+    $s.encode('utf-8').map({
+        my $b = $_;
+        ($b == 0x2D || $b == 0x2E || $b == 0x5F || $b == 0x7E
+            || ($b >= 0x30 && $b <= 0x39)
+            || ($b >= 0x41 && $b <= 0x5A)
+            || ($b >= 0x61 && $b <= 0x7A))
+            ?? chr($b)
+            !! '%' ~ $b.fmt('%02X')
+    }).join;
+}
+
+my $svc = make-service();
+my &handler = $svc.handler;
+
+subtest 'POST JSON 基础查询' => {
+    my $ctx = post-ctx(to-json(%(query => '{ hello }')));
+    handler($ctx);
+    is $ctx.status, 200, 'HTTP 200';
+    is $ctx.content-type, 'application/json; charset=utf-8', '响应类型 JSON';
+    my %p = payload($ctx);
+    is %p<data><hello>, 'Hello World', '默认参数';
+    nok %p<errors>, '无 errors';
+};
+
+subtest '变量与 operationName' => {
+    my $ctx = post-ctx(to-json(%(
+        query         => 'query Greet($name: String) { hello(name: $name) }',
+        variables     => %(name => 'Raku'),
+        operationName => 'Greet',
+    )));
+    handler($ctx);
+    is $ctx.status, 200, 'HTTP 200';
+    is payload($ctx)<data><hello>, 'Hello Raku', '变量生效';
+};
+
+subtest '嵌套对象与别名' => {
+    my $ctx = post-ctx(to-json(%(query => '{ u: user(id: 7) { id name } }')));
+    handler($ctx);
+    is $ctx.status, 200, 'HTTP 200';
+    my %p = payload($ctx);
+    is %p<data><u><id>, 7, '嵌套标量 id';
+    is %p<data><u><name>, 'User7', '嵌套标量 name';
+};
+
+subtest '执行错误仍返回 200' => {
+    my $ctx = post-ctx(to-json(%(query => '{ missing }')));
+    handler($ctx);
+    is $ctx.status, 200, 'HTTP 200';
+    my %p = payload($ctx);
+    ok %p<errors>[0]<message>.defined, 'errors 含 message';
+    nok %p<data>, '无 data';
+};
+
+subtest 'application/graphql 原文查询' => {
+    my $ctx = post-ctx('{ hello(name: "Raw") }', ct => 'application/graphql');
+    handler($ctx);
+    is $ctx.status, 200, 'HTTP 200';
+    is payload($ctx)<data><hello>, 'Hello Raw', '原文查询执行';
+};
+
+subtest 'GET 查询与 variables' => {
+    my $q = enc('query Q($n: String) { hello(name: $n) }');
+    my $v = enc(to-json(%(n => 'GetVar')));
+    my $ctx = get-ctx("/graphql?query=$q&variables=$v");
+    handler($ctx);
+    is $ctx.status, 200, 'HTTP 200';
+    is payload($ctx)<data><hello>, 'Hello GetVar', 'GET 变量生效';
+};
+
+subtest 'GET 拒绝 mutation' => {
+    my $ctx = get-ctx('/graphql?query=' ~ enc('mutation { bump(n: 1) }'));
+    handler($ctx);
+    is $ctx.status, 405, 'HTTP 405';
+    is $ctx.headers<allow>, 'POST', 'Allow: POST';
+};
+
+subtest '请求校验' => {
+    my $c1 = post-ctx(to-json(%(variables => %())));
+    handler($c1);
+    is $c1.status, 400, '缺少 query 返回 400';
+    ok payload($c1)<errors>[0]<message>.defined, '错误信息';
+
+    my $c2 = post-ctx('{ not json');
+    handler($c2);
+    is $c2.status, 400, '非法 JSON 返回 400';
+
+    my $c3 = post-ctx(to-json(%(query => '{ hello }', variables => [1, 2])));
+    handler($c3);
+    is $c3.status, 400, 'variables 非对象返回 400';
+
+    my $c4 = post-ctx('{ hello }', ct => 'text/plain');
+    handler($c4);
+    is $c4.status, 415, '不支持的 Content-Type 返回 415';
+
+    my $c5 = get-ctx('/graphql');
+    handler($c5);
+    is $c5.status, 400, 'GET 缺少 query 返回 400';
+};
+
+subtest 'allow-get 关闭' => {
+    my $off = make-service(:!allow-get);
+    my $ctx = get-ctx('/graphql?query=' ~ enc('{ hello }'));
+    $off.handler.($ctx);
+    is $ctx.status, 405, 'GET 返回 405';
+    is $ctx.headers<allow>, 'POST', 'Allow: POST';
+
+    my $post = post-ctx(to-json(%(query => '{ hello }')));
+    $off.handler.($post);
+    is $post.status, 200, 'POST 仍可用';
+};
+
+subtest 'schema-file 载入' => {
+    my $file = $*TMPDIR.add('firefly-graphql-' ~ (^100000).pick ~ '.graphqls');
+    $file.spurt('type Query { ping: String }');
+    LEAVE { $file.unlink if $file.e }
+    my $s = GraphQLService.new(
+        schema-file => $file.Str,
+        resolvers   => %( Query => %( ping => sub { 'pong' } ) ),
+    );
+    my $ctx = post-ctx(to-json(%(query => '{ ping }')));
+    $s.handler.($ctx);
+    is $ctx.status, 200, 'HTTP 200';
+    is payload($ctx)<data><ping>, 'pong', '文件 schema 生效';
+};
+
+subtest '真实 HTTP 集成' => {
+    my $port = 28000 + (^1000).pick;
+    my $app = App.new;
+    $svc.install($app);
+
+    my $server = Cro::HTTP::Server.new(
+        host        => '127.0.0.1',
+        :$port,
+        application => $app.as-transform,
+    );
+    $server.start;
+
+    my $post = await Cro::HTTP::Client.post(
+        "http://127.0.0.1:$port/graphql",
+        content-type => 'application/json',
+        body         => to-json(%(query => '{ hello(name: "HTTP") }')),
+    );
+    is $post.status, 200, 'POST HTTP 200';
+    is (await $post.body)<data><hello>, 'Hello HTTP', 'POST 查询结果';
+
+    my $get = await Cro::HTTP::Client.get(
+        "http://127.0.0.1:$port/graphql?query=" ~ enc('{ hello }'),
+    );
+    is $get.status, 200, 'GET HTTP 200';
+    is (await $get.body)<data><hello>, 'Hello World', 'GET 查询结果';
+
+    $server.stop;
+};
+
+done-testing;

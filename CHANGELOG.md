@@ -2,6 +2,25 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.4.0 — GraphQL 适配
+
+### 新增
+
+- `FireFly::GraphQL` / `GraphQLService`：基于 `GraphQL:ver<0.6.2+>` 的 GraphQL over HTTP 适配，schema 由 SDL 字符串（`:schema`）或文件（`:schema-file`）提供。
+- POST 支持 `application/json`（`query` / `variables` / `operationName`）与 `application/graphql`；GET 支持 `?query=&variables=&operationName=`，且仅允许 query 操作。
+- `install($app, :$path('/graphql'))` 默认注册 GET + POST；`allow-get => False` 时只注册 POST，GET 返回 405 + `Allow: POST`。
+- 请求校验失败返回 400，不支持的 Content-Type 返回 415，响应体统一为 `{"errors":[{"message":...}]}`；执行错误仍为 HTTP 200，明细在 `errors` 中。
+- 适配层对 `GraphQL::Schema` 的执行加锁，规避模块内部 errors / session 状态在并发下相互影响。
+
+### 变更
+
+- `META6.json` 新增依赖 `GraphQL:ver<0.6.2+>`（其自身依赖 `Text::Wrap`，由包管理器自动安装）。
+- 示例应用注册 `/graphql`，演示查询、变量与变更。
+
+### 兼容性
+
+- 仅新增模块与示例路由，既有 API 不变；新增 `t/28-graphql` 覆盖 POST / GET、变量、错误语义与真实 HTTP 集成。
+
 ## v1.3.0 — WebSocket 房间与广播
 
 ### 新增
