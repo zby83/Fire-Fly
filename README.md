@@ -158,6 +158,17 @@ $app.add('POST', '/rpc', $rpc.handler);
 - 处理器抛 `JSONRPCError.new(:code(-32000), :message('自定义'))` 可返回业务错误码。
 - 通知（无 `id`）返回 `202 Accepted`（无 body）。
 
+JSON-RPC over WebSocket（文本帧进出，共用同一注册表）：
+
+```raku
+use FireFly::RPC::JSONRPC;
+
+$app.add('GET', '/rpc-ws', -> $ctx { ws-jsonrpc($ctx, $rpc) });
+```
+
+- 每条文本帧交给 `handle-payload`，有响应则回发 JSON 文本；通知不回复，批量以 JSON 数组返回。
+- 非文本帧忽略；`:heartbeat => 秒数` 可开启服务端 Ping，`:&on-session` 在连接建立时回调以便推送。
+
 ### MCP（FireFly::MCP）
 
 ```raku
@@ -194,6 +205,23 @@ $transport.send($session-id, '{"jsonrpc":"2.0","method":"notifications/progress"
 - `POST /mcp`：`initialize` 下发 `Mcp-Session-Id`，后续请求必须携带；缺失 400，未知会话 404。
 - 请求头需声明 `Accept: application/json, text/event-stream`，否则 406；`Content-Type` 非 JSON 返回 415。
 - `GET /mcp`：SSE 服务端推送流（心跳 + `send()` 消息）；`DELETE /mcp` 终止会话返回 204。
+
+WebSocket 传输（每个连接即一个会话，方法分发与 HTTP 完全一致）：
+
+```raku
+my $ws = MCPWebSocketTransport.new(
+    :$rpc,
+    on-session => -> $sid, $session { note "连接 $sid" },
+    on-close   => -> $sid { note "断开 $sid" },
+);
+$ws.install($app);                 # GET /mcp/ws
+$ws.send($sid, '{"jsonrpc":"2.0","method":"notifications/progress"}');
+$ws.session-count;                 # 当前连接数
+```
+
+- 客户端连接后直接发送 JSON-RPC 文本帧；`initialize` / `tools/*` / `resources/*` / `prompts/*` 复用同一注册表。
+- `send()` 向指定会话推送文本消息（通常是 MCP notification）；未知会话返回 `False`，断开后自动清理。
+- `heartbeat` 默认 15 秒（WS Ping）；`:path` 可改挂载路径。
 
 ### SSE（FireFly::SSE）
 
@@ -447,6 +475,8 @@ raku -Ilib t\14-session.rakutest
 raku -Ilib t\15-keepalive.rakutest
 raku -Ilib t\16-keepalive-integration.rakutest
 raku -Ilib t\17-request-timeout.rakutest
+raku -Ilib t\18-ws-broadcast-example.rakutest
+raku -Ilib t\19-rpc-ws.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：

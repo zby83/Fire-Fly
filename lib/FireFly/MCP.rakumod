@@ -324,3 +324,67 @@ class MCPHTTPTransport is export {
         False
     }
 }
+
+# MCP over WebSocket 传输：每个连接即一个会话，复用同一 JSON-RPC 注册表
+# （initialize / tools / resources / prompts 全部走协议层）。
+# 客户端连接后直接发送 JSON-RPC 文本帧；服务端通过 send() 推送文本消息，
+# 通常为 MCP notification。路径默认 /mcp/ws。
+class MCPWebSocketTransport is export {
+    has JSONRPC $.rpc is required;
+    has Str $.path = '/mcp/ws';
+    has Numeric $.heartbeat = 15;
+    # 新会话建立后回调：(Str $sid, $session)。可用于记录或主动推送
+    has $.on-session;
+    # 会话结束后回调：(Str $sid)
+    has $.on-close;
+
+    has %.sessions;
+    has Lock $!lock .= new;
+    has Int $!seq = 0;
+
+    # 挂到 FireFly::App 上
+    method install($app --> Nil) {
+        $app.add('GET', $!path, -> $ctx { self.handle($ctx) });
+    }
+
+    method handle(Context $ctx --> Status) {
+        my $self = self;
+        my $on-session = $!on-session;
+        my $on-close = $!on-close;
+
+        ws-jsonrpc($ctx, $!rpc, heartbeat => $!heartbeat, on-session => -> $session {
+            my $sid = $self!register($session);
+            $on-session($sid, $session) if $on-session.defined;
+
+            start {
+                await $session.closed-promise;
+                $self!unregister($sid);
+                $on-close($sid) if $on-close.defined;
+            }
+        });
+    }
+
+    # 向指定会话推送一条文本消息（JSON 序列化后的通知等）；会话不存在返回 False
+    method send(Str:D $sid, Str:D $message --> Bool) {
+        my $session = $!lock.protect: { %.sessions{$sid} };
+        return False without $session;
+        $session.send($message);
+        True;
+    }
+
+    method session-count(--> Int) {
+        $!lock.protect: { %.sessions.elems };
+    }
+
+    method !register($session --> Str) {
+        $!lock.protect: {
+            my $sid = 'ws-' ~ (++$!seq);
+            %.sessions{$sid} = $session;
+            $sid;
+        }
+    }
+
+    method !unregister(Str:D $sid --> Nil) {
+        $!lock.protect: { %.sessions{$sid}:delete };
+    }
+}

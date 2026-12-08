@@ -1,0 +1,175 @@
+use Test;
+use lib 'lib';
+
+use JSON::Fast;
+use Cro::HTTP::Server;
+use Cro::WebSocket::Client;
+use FireFly::App;
+use FireFly::RPC::JSONRPC;
+use FireFly::MCP;
+
+# 验证 JSON-RPC / MCP 的 WebSocket 传输：请求/通知/批量/错误、MCP 方法与服务端推送。
+
+my $port = 19000 + (^1000).pick;
+
+my $rpc = JSONRPC.new;
+$rpc.register('add', -> $params, $ctx {
+    ($params<a> // 0) + ($params<b> // 0);
+});
+$rpc.register('boom', -> $params, $ctx {
+    die JSONRPCError.new(:code(4321), :message('boom'));
+});
+
+my $mcp = MCP.new(:name('firefly-test'), :version('9.9.9'));
+$mcp.tool('echo', '回显文本', { type => 'object' }, -> $args {
+    'echo: ' ~ ($args<text> // '');
+});
+$mcp.install($rpc);
+
+my $new-sessions = Channel.new;
+my $closed-sessions = Channel.new;
+
+my $transport = MCPWebSocketTransport.new(
+    :$rpc,
+    heartbeat => 0,
+    on-session => -> $sid, $session { $new-sessions.send($sid) },
+    on-close   => -> $sid { $closed-sessions.send($sid) },
+);
+
+my $app = App.new;
+$app.add('GET', '/rpc-ws', -> $ctx { ws-jsonrpc($ctx, $rpc) });
+$transport.install($app);
+
+my $server = Cro::HTTP::Server.new(
+    host        => '127.0.0.1',
+    :$port,
+    application => $app.as-transform,
+);
+$server.start;
+
+sub connect-client(Str $path --> List) {
+    my $conn = await Cro::WebSocket::Client.new(uri => "ws://127.0.0.1:$port$path").connect;
+    my $inbox = Channel.new;
+    $conn.messages.tap: -> $m {
+        my $blob = await $m.body-blob;
+        $inbox.send: $blob.decode('utf-8') if $m.is-text;
+    };
+    ($conn, $inbox)
+}
+
+sub recv-json($inbox, :$timeout = 5 --> Any) {
+    my $p = start { $inbox.receive };
+    await Promise.anyof($p, Promise.in($timeout));
+    return Nil unless $p.status ~~ Kept;
+    try from-json($p.result)
+}
+
+my ($rpc-conn, $rpc-in) = connect-client('/rpc-ws');
+ok $rpc-conn.defined, 'JSON-RPC WebSocket 握手成功';
+
+subtest '普通请求' => {
+    $rpc-conn.send(to-json({
+        jsonrpc => '2.0', id => 1, method => 'add', params => { a => 1, b => 2 },
+    }, :!pretty));
+    my $r = recv-json($rpc-in);
+    is $r<jsonrpc>, '2.0', '协议版本';
+    is $r<id>, 1, 'id 原样返回';
+    is $r<result>, 3, '结果正确';
+};
+
+subtest '通知不回复' => {
+    # 通知（无 id）即使方法抛错也不产生响应，随后请求的响应应是第一条消息
+    $rpc-conn.send(to-json({ jsonrpc => '2.0', method => 'boom' }, :!pretty));
+    $rpc-conn.send(to-json({
+        jsonrpc => '2.0', id => 2, method => 'add', params => { a => 2, b => 3 },
+    }, :!pretty));
+    my $r = recv-json($rpc-in);
+    is $r<id>, 2, '通知被跳过，只收到请求响应';
+    is $r<result>, 5, '结果正确';
+};
+
+subtest '解析错误与自定义错误码' => {
+    $rpc-conn.send('not-json');
+    my $bad = recv-json($rpc-in);
+    is $bad<error><code>, -32700, '解析错误 -32700';
+
+    $rpc-conn.send(to-json({
+        jsonrpc => '2.0', id => 3, method => 'boom',
+    }, :!pretty));
+    my $err = recv-json($rpc-in);
+    is $err<error><code>, 4321, 'JSONRPCError 自定义码透传';
+};
+
+subtest '批量请求' => {
+    $rpc-conn.send(to-json([
+        { jsonrpc => '2.0', id => 4, method => 'add', params => { a => 1, b => 1 } },
+        { jsonrpc => '2.0', method => 'boom' },
+    ], :!pretty));
+    my $r = recv-json($rpc-in);
+    is $r.elems, 1, '通知不进入批量响应';
+    is $r[0]<id>, 4, 'id 正确';
+    is $r[0]<result>, 2, '结果正确';
+};
+
+my ($mcp-conn, $mcp-in) = connect-client('/mcp/ws');
+
+my $sid = $new-sessions.receive;
+ok $sid.defined, 'MCP WebSocket 会话已登记';
+is $transport.session-count(), 1, '会话数为 1';
+
+subtest 'MCP initialize' => {
+    $mcp-conn.send(to-json({
+        jsonrpc => '2.0', id => 10, method => 'initialize',
+        params => {
+            protocolVersion => '2025-06-18',
+            capabilities    => %(),
+            clientInfo      => { name => 'test', version => '0' },
+        },
+    }, :!pretty));
+    my $r = recv-json($mcp-in);
+    is $r<result><protocolVersion>, '2025-06-18', '协商协议版本';
+    is $r<result><serverInfo><name>, 'firefly-test', '服务端名称';
+    ok $r<result><capabilities><tools>:exists, '声明 tools 能力';
+};
+
+subtest 'tools/list 与 tools/call' => {
+    $mcp-conn.send(to-json({ jsonrpc => '2.0', id => 11, method => 'tools/list' }, :!pretty));
+    my $list = recv-json($mcp-in);
+    is $list<result><tools>.elems, 1, '一个工具';
+    is $list<result><tools>[0]<name>, 'echo', '工具名';
+
+    $mcp-conn.send(to-json({
+        jsonrpc => '2.0', id => 12, method => 'tools/call',
+        params => { name => 'echo', arguments => { text => 'hi' } },
+    }, :!pretty));
+    my $call = recv-json($mcp-in);
+    is $call<result><content>[0]<text>, 'echo: hi', '工具结果';
+    ok $call<result><isError> == False, 'isError 为 false';
+};
+
+subtest '服务端推送' => {
+    ok $transport.send($sid, to-json({
+        jsonrpc => '2.0', method => 'notifications/message',
+        params => { level => 'info', data => 'push' },
+    }, :!pretty)), 'send 返回 True';
+    my $push = recv-json($mcp-in);
+    is $push<method>, 'notifications/message', '推送到达客户端';
+    is $push<params><data>, 'push', '推送内容正确';
+
+    nok $transport.send('ws-unknown', '{}'), '未知会话 send 返回 False';
+};
+
+subtest '断开后清理会话' => {
+    await $mcp-conn.close;
+    my $closed-sid;
+    my $p = start { $closed-sessions.receive };
+    await Promise.anyof($p, Promise.in(3));
+    $closed-sid = $p.result if $p.status ~~ Kept;
+    is $closed-sid, $sid, 'on-close 回调携带会话 id';
+    is $transport.session-count(), 0, '会话已清理';
+    nok $transport.send($sid, '{}'), '清理后 send 返回 False';
+};
+
+await $rpc-conn.close;
+$server.stop;
+done-testing;

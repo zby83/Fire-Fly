@@ -3,6 +3,7 @@ unit module FireFly::RPC::JSONRPC;
 use JSON::Fast;
 use FireFly::Status;
 use FireFly::Context;
+use FireFly::WebSocket;
 
 # 处理器可以抛出它来返回自定义错误码
 class JSONRPCError is Exception is export {
@@ -125,4 +126,21 @@ class JSONRPC is export {
         %err<data> = $data if $data.defined;
         %(jsonrpc => '2.0', id => ($id.defined ?? $id !! Any), error => %err);
     }
+}
+
+# JSON-RPC over WebSocket：把当前请求升级为 WS，每条文本帧交给 handle-payload，
+# 有响应则回发 JSON 文本；通知（无 id）不回复。:&on-session 在连接建立时回调，
+# 可用于服务端主动推送（session.send）。
+sub ws-jsonrpc(Context $ctx, JSONRPC:D $rpc, Numeric :$heartbeat = 0,
+                :&on-session --> Status) is export {
+    web-socket($ctx, -> $session {
+        &on-session($session) if &on-session.defined;
+
+        $session.messages.tap: -> $m {
+            if $m ~~ Str {
+                my $out = $rpc.handle-payload($m, $ctx);
+                $session.send(to-json($out, :!pretty)) if $out.defined;
+            }
+        };
+    }, heartbeat => $heartbeat)
 }
