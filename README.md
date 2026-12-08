@@ -405,11 +405,11 @@ Cro::HTTP::Router 对照实现见 [bench/cro-baseline.raku](bench/cro-baseline.r
 
 | 场景 | FireFly | Cro::HTTP::Router 原生 |
 | --- | --- | --- |
-| `GET /`（c=20） | 3256 rps / 6.14ms | 2713 rps / 7.37ms |
-| `GET /json` | 3113 rps / 6.42ms | 2675 rps / 7.47ms |
-| `GET /users/{id:int}` | 3130 rps / 6.39ms | 2568 rps / 7.79ms |
+| `GET /`（c=20） | 1882 rps / 10.61ms | 2423 rps / 8.25ms |
+| `GET /json` | 1866 rps / 10.71ms | 2484 rps / 8.05ms |
+| `GET /users/{id:int}` | 1917 rps / 10.43ms | 2334 rps / 8.56ms |
 
-结论：路由与中间件开销可忽略，本机 Cro/MoarVM 吞吐上限约 3.1k rps。
+结论：FireFly 吞吐约为 Cro::HTTP::Router 原生实现的 75%~82%，差额主要来自每请求的上下文组装、路由与中间件链；本次测量 Cro/MoarVM 单机上限约 2.4k rps（2026-12-08，Windows + Rakudo/MoarVM）。与 0.3.x 时期的旧数据相比绝对吞吐下降，同期 Cro 基线也下降约 10%，建议以本机实际复现结果为准。
 
 ## 测试
 
