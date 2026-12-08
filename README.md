@@ -394,7 +394,7 @@ $app.add('GET', '/ws', -> $ctx {
 
 ### gRPC-Web（FireFly::GRPC::Web）
 
-按原始 protobuf 字节透传的一元 + 服务端流适配，不依赖第三方 protobuf 运行时：
+按原始 protobuf 字节透传的一元 + 服务端流 + 缓冲式客户端流适配，不依赖第三方 protobuf 运行时：
 
 ```raku
 use FireFly::GRPC::Web;
@@ -412,6 +412,8 @@ $grpc.install($app);                  # 默认接管 POST /{*grpc-path}
 - 请求 `Content-Type` 接受 `application/grpc-web+proto`（二进制）与 `application/grpc-web-text+proto`（base64），`+proto` 可省略；其余类型返回 415。
 - 帧格式为 5 字节头（1 字节标志 + 4 字节大端长度）+ 负载；响应数据帧后追加 trailer 帧（标志 `0x80`），内含 `grpc-status` / `grpc-message`。
 - 一元处理器返回 `Blob`（或 `Str`，按 UTF-8 编码）；服务端流返回 `Supply`，逐条消息输出，正常结束或出错都会补上 trailer。
+- 缓冲式客户端流用 `add-client-stream` 注册，处理器签名 `-> @messages, $ctx { ... }`：服务端先读完整请求体，把其中所有数据帧（0..N 条，已逐帧解压）一次性以消息列表传入；返回值仍按 `Blob`（一元）或 `Supply`（服务端流）处理。标准 gRPC-Web 只定义一元与服务端流，浏览器 fetch 无法交错收发，因此不提供真正的双向流（HTTP/1.1 下无法实现），此 API 主要面向上游代理或非浏览器客户端。
+- 单条消息大小上限对客户端流的每一帧分别生效。
 - 错误码：处理器异常 13（INTERNAL），方法不存在 12（UNIMPLEMENTED），非法请求帧 13，超过 `max-message-size` 为 8（RESOURCE_EXHAUSTED），deadline 超时 4（DEADLINE_EXCEEDED）；gRPC 级错误仍使用 HTTP 200，状态在 trailer 中。
 - 处理器可抛出 `GRPCError.new(:status(5), :message('not found'))` 指定错误状态与消息，一元与流式都会沿用。
 - `GRPCWeb.new(:max-message-size(1_048_576))` 限制入站一元消息与服务端流单条消息大小；0 表示不限制。压缩请求按解压后的消息大小计算。

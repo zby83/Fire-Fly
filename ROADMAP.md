@@ -82,6 +82,7 @@
 | v1.8.1 | 已完成：解压改用系统 zlib（2026-12-09） | Linux 直接绑定系统 zlib `inflate`（复用 `z_stream` 结构），系统不可用时回退 `gzip -dc`；请求 + 响应 gzip 吞吐回升至 ~210 req/s（外部进程方案 27.7 req/s）；`t/12`、`t/26` 通过 |
 | v1.9.0 | 已完成：gRPC-Web 响应压缩阈值（2026-12-09） | `GRPCWeb.new(:gzip-min-size(N))` 按消息大小跳过 gzip（一元与流式逐帧）；默认 0 保持原行为；`t/26` 扩展至 28 个子测试 |
 | v1.10.0 | 已完成：Redis 会话存储（2026-12-09） | `FireFly::Session::Redis`（`SessionRedis does SessionStorage`）：会话 JSON 存于 Redis、`SET ... EX ttl`、重连重试；`t/31`（无 Redis 自动跳过） |
+| v1.11.0 | 已完成：gRPC-Web 缓冲式客户端流（2026-12-09） | `GRPCWeb.add-client-stream`：读完整请求体后把 0..N 条消息交给处理器，返回一元/服务端流；明确不支持双向交错；`t/26` 扩至 32 个子测试 |
 
 ## 四、需要拍板的决策
 

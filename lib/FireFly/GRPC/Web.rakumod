@@ -131,11 +131,18 @@ my sub payload-blob($v --> Blob) {
     }
 }
 
-# gRPC-Web 适配（一元 + 服务端流，protobuf 负载按原始字节透传）。
-# 处理器签名：-> Blob $request-message, $ctx { ... }
+# gRPC-Web 适配（一元 + 服务端流 + 缓冲式客户端流，protobuf 负载按原始字节透传）。
+# 处理器签名：
+#   一元 / 服务端流：-> Blob $request-message, $ctx { ... }
+#   客户端流：      -> @messages, $ctx { ... }（请求体全部读完后的消息列表，可为空）
 # 返回 Blob 视为一元响应；返回 Supply 视为服务端流（逐条消息输出）。
+#
+# 注意：标准 gRPC-Web 只定义一元与服务端流；浏览器 fetch 无法交错发送请求与接收响应，
+# 因此这里的客户端流是“缓冲式”——服务端先读完整请求体，再把多条消息交给处理器，
+# 返回一元或服务端流响应。真正逐条交错的双向流在 HTTP/1.1 下无法实现。
 class GRPCWeb is export {
     has %!handlers;
+    has %!client-stream;   # 标记以客户端流方式注册的方法
     has Str $!prefix = '';
     has Int $!max-message-size = 0;
     has Int $!gzip-min-size = 0;
@@ -163,9 +170,21 @@ class GRPCWeb is export {
 
     # 注册方法；路径形如 'package.Service/Method'，首尾斜杠会被忽略。
     method add(Str:D $path, &handler --> Nil) {
+        %!handlers{self!key($path)} = &handler;
+    }
+
+    # 注册缓冲式客户端流方法：请求体可携带 0..N 条消息，处理器签名 -> @messages, $ctx。
+    method add-client-stream(Str:D $path, &handler --> Nil) {
+        my Str $k = self!key($path);
+        %!handlers{$k} = &handler;
+        %!client-stream{$k} = True;
+    }
+
+    # 规范化方法路径，拒绝空路径
+    method !key(Str:D $path --> Str) {
         my Str $key = $path.trim.subst(/^ '/'+/, '').subst(/ '/'+ $/, '');
         die "gRPC method path must not be empty" unless $key.chars;
-        %!handlers{$key} = &handler;
+        $key
     }
 
     # 挂载到 App。默认接管 POST /{*grpc-path}；传入 :prefix 可收窄到 /prefix 之下。
@@ -291,28 +310,38 @@ class GRPCWeb is export {
         }
 
         my @data = @frames.grep({ (($_<flag> +& 0x80) == 0) }).List;
-        unless @data.elems == 1 {
-            return self!error-response(
-                $ctx, 13, "unary request expects exactly one message, got {@data.elems}", $text,
-                $method-path, $start);
-        }
-
-        my Blob $request = @data[0]<data>;
-        if $!max-message-size > 0 && $request.bytes > $!max-message-size {
-            return self!error-response(
-                $ctx, 8,
-                "request message of {$request.bytes} bytes exceeds max-message-size {$!max-message-size}",
-                $text, $method-path, $start);
-        }
 
         my $h = %!handlers{$method-path};
         return self!error-response($ctx, 12, "method not found: $method-path", $text, $method-path, $start)
             unless $h.defined;
+        my Bool $client-stream = %!client-stream{$method-path} // False;
+
+        # 一元要求恰好一条消息；缓冲式客户端流允许 0..N 条（请求体读完后一次性交给处理器）。
+        unless $client-stream {
+            unless @data.elems == 1 {
+                return self!error-response(
+                    $ctx, 13, "unary request expects exactly one message, got {@data.elems}", $text,
+                    $method-path, $start);
+            }
+        }
+
+        if $!max-message-size > 0 {
+            for @data -> $f {
+                if $f<data>.bytes > $!max-message-size {
+                    return self!error-response(
+                        $ctx, 8,
+                        "request message of {$f<data>.bytes} bytes exceeds max-message-size {$!max-message-size}",
+                        $text, $method-path, $start);
+                }
+            }
+        }
+
+        my @messages = @data.map({ $_<data> }).List;
 
         my $result;
         my $call-err;
         try {
-            $result = $h($request, $ctx);
+            $result = $client-stream ?? $h(@messages, $ctx) !! $h(@messages[0], $ctx);
             CATCH { default { $call-err = $_ } }
         }
         if $call-err.defined {

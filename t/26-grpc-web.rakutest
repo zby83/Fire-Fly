@@ -604,5 +604,80 @@ subtest '真实 HTTP 集成' => {
     $server.stop;
 };
 
+subtest '缓冲式客户端流（多条消息聚合）' => {
+    my $g = GRPCWeb.new;
+    my Int $seen;
+    $g.add-client-stream('demo.Echo/Collect', -> @msgs, $ctx {
+        $seen = @msgs.elems;
+        @msgs.map({ $_.decode }).join('+').encode
+    });
+    my @parts = <a b c>;
+    my $ctx = make-ctx('/demo.Echo/Collect',
+        [~] @parts.map({ grpc-frame($_.encode) }));
+    $g.handler()($ctx);
+
+    is $seen, 3, '处理器一次拿到 3 条消息';
+    my @data = data-frames($ctx);
+    is @data.elems, 1, '返回一元响应';
+    is @data[0]<data>.decode, 'a+b+c', '消息按顺序聚合';
+    like trailer-text($ctx), /'grpc-status: 0'/, '成功 trailer';
+};
+
+subtest '缓冲式客户端流允许空请求' => {
+    my $g = GRPCWeb.new;
+    $g.add-client-stream('demo.Echo/Count', -> @msgs, $ctx { @msgs.elems.Str.encode });
+    my $ctx = make-ctx('/demo.Echo/Count', Buf.new);
+    $g.handler()($ctx);
+
+    my @data = data-frames($ctx);
+    is @data.elems, 1, '仍返回一条响应';
+    is @data[0]<data>.decode, '0', '空请求得到 0';
+    like trailer-text($ctx), /'grpc-status: 0'/, '成功 trailer';
+};
+
+subtest '缓冲式客户端流逐帧解压与大小上限' => {
+    my $g = GRPCWeb.new(max-message-size => 4);
+    my Bool $called = False;
+    $g.add-client-stream('demo.Echo/Join', -> @msgs, $ctx {
+        $called = True;
+        @msgs.map(*.decode).join(',').encode
+    });
+    my $h = $g.handler;
+
+    my $ok = make-ctx('/demo.Echo/Join',
+        grpc-frame(gzip-compress('x'.encode), :flag(0x01)) ~ grpc-frame('yz'.encode),
+        headers => %(grpc-encoding => 'gzip', grpc-accept-encoding => 'identity'));
+    $h($ok);
+    ok $called, '所有数据帧交给处理器';
+    is data-frames($ok)[0]<data>.decode, 'x,yz', '压缩帧被解压、未压缩帧原样保留';
+
+    $called = False;
+    my $big = make-ctx('/demo.Echo/Join',
+        grpc-frame('ok'.encode) ~ grpc-frame('toolong'.encode));
+    $h($big);
+    nok $called, '任一帧超限即不调用处理器';
+    like trailer-text($big), /'grpc-status: 8'/, 'RESOURCE_EXHAUSTED';
+    like trailer-text($big), /'exceeds max-message-size'/, '说明原因';
+};
+
+subtest '缓冲式客户端流（text 模式）并返回服务端流' => {
+    my $g = GRPCWeb.new;
+    $g.add-client-stream('demo.Echo/StreamBack', -> @msgs, $ctx {
+        Supply.from-list(@msgs)
+    });
+    my @parts = <p q>;
+    my Buf $req = Buf.new;
+    $req.append: grpc-frame($_.encode) for @parts;
+    my Str $body = encode-base64($req, :str);
+    my $ctx = make-ctx('/demo.Echo/StreamBack', $body, ct => 'application/grpc-web-text+proto');
+    $g.handler()($ctx);
+
+    my $raw = collect-body($ctx.body).decode('utf-8');
+    my @frames = grpc-parse-frames(decode-base64($raw, :bin));
+    is @frames.grep({ ($_<flag> +& 0x80) == 0 }).map({ $_<data>.decode }).join(','),
+       'p,q', '客户端多条消息经服务端流逐条返回';
+    like @frames.tail<data>.decode, /'grpc-status: 0'/, '成功 trailer';
+};
+
 done-testing;
 
