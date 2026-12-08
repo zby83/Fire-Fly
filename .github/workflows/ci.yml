@@ -7,10 +7,12 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
 
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         raku: [latest]
 
     steps:
@@ -24,7 +26,14 @@ jobs:
       - name: Install dependencies
         run: zef install --deps-only --/test .
 
+      - name: Build module
+        run: zef build .
+
+      - name: Compile example
+        run: raku -c -Ilib -Iexamples examples/MyApp.rakumod
+
       - name: Run tests
+        shell: bash
         run: |
           set -e
           for f in t/*.rakutest; do

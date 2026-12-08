@@ -53,6 +53,27 @@ react { whenever signal(SIGINT) { $server.stop; done } }
 
 要求：Rakudo（MoarVM）+ Cro::HTTP + Cro::WebSocket + JSON::Fast + Compress::Zlib::Raw。
 
+## 示例
+
+仓库自带一个可直接运行的示例应用 [examples/MyApp.rakumod](examples/MyApp.rakumod)，演示路由、JSON、中间件、静态文件与指标端点：
+
+```powershell
+raku -Ilib -Iexamples bin\firefly --port=3000 MyApp
+```
+
+启动后访问：
+
+| 路径 | 说明 |
+| --- | --- |
+| `GET /` | 示例首页 |
+| `GET /hello/firefly` | 路径参数（`alpha` 约束）与 JSON 响应 |
+| `GET /users/42` | 路径参数（`int` 约束） |
+| `POST /echo` | 回显请求体（受 `max-body-size` / `body-timeout` 保护） |
+| `GET /static/index.html` | `examples/public` 下的静态文件，附带 `style.css` |
+| `GET /metrics` | Prometheus 文本格式指标 |
+
+访问日志由 CLI 默认开启，示例应用本身只注册了 CORS、压缩与指标中间件。
+
 ## 核心 API
 
 ### 路由（FireFly::Router）
@@ -288,8 +309,25 @@ raku -Ilib -I. bin\firefly --host=127.0.0.1 --port=3000 MyApp
 - 模块需导出 `sub app`，返回 `FireFly::App`（或任意 Cro application）。
 - 默认启用访问日志，`--/log` 关闭。
 - `--drain-timeout`：收到 SIGINT/SIGTERM 后等待在途请求排空的上限（秒），默认 10。
+- 在途请求计数依赖应用支持 `intercept`；传入纯 Cro application 时只停止接收新连接，无法统计排空进度。
 
 ## 基准（本机 MoarVM，oha 8s）
+
+复现脚本：[bench/server.raku](bench/server.raku) 监听 `127.0.0.1:8099`，路由与中间件与表中场景一致：
+
+```powershell
+raku -Ilib bench\server.raku
+```
+
+另开终端压测：
+
+```powershell
+oha -z 8s -c 20 http://127.0.0.1:8099/
+oha -z 8s -c 20 http://127.0.0.1:8099/json
+oha -z 8s -c 20 http://127.0.0.1:8099/users/42
+```
+
+Cro::HTTP::Router 对照实现见 [bench/cro-baseline.raku](bench/cro-baseline.raku)，启动方式相同，端口为 8098。
 
 | 场景 | FireFly | Cro::HTTP::Router 原生 |
 | --- | --- | --- |
@@ -322,7 +360,7 @@ Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`
 for f in t/*.rakutest; do raku -Ilib "$f"; done
 ```
 
-CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：ubuntu-latest + `Raku/setup-raku@v1`，安装依赖后逐个运行上述测试。仓库尚未初始化，workflow 目前未在远端触发过。
+CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-latest` 与 `windows-latest` 双平台，安装依赖后执行 `zef build .`（校验 META6 `provides`）、`raku -c` 编译示例，再逐个运行上述测试。
 
 ## 限制（v1 明确不做）
 
