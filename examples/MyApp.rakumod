@@ -96,6 +96,8 @@ SDL
 
     my $gql = GraphQLService.new(
         :$schema,
+        max-depth      => 8,
+        max-complexity => 100,
         resolvers => %(
             Query => %(
                 hello => sub (:$name) { "Hello $name" },

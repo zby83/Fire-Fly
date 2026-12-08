@@ -2,6 +2,7 @@ use Test;
 use lib 'lib';
 
 use JSON::Fast;
+use Digest::SHA256::Native;
 use Cro::HTTP::Client;
 use Cro::HTTP::Server;
 use FireFly::App;
@@ -18,12 +19,17 @@ my Str $sdl = q:to/SDL/;
 type Query {
   hello(name: String): String
   user(id: Int!): User
+  nested: Level1
 }
 
 type User {
   id: Int
   name: String
 }
+
+type Level1 { level2: Level2 }
+type Level2 { level3: Level3 }
+type Level3 { value: Int }
 
 type Mutation {
   bump(n: Int!): Int
@@ -32,16 +38,17 @@ SDL
 
 my %resolvers = %(
     Query    => %(
-        hello => sub (:$name) { 'Hello ' ~ ($name // 'World') },
-        user  => sub (:$id) { %(id => $id, name => "User$id") },
+        hello  => sub (:$name) { 'Hello ' ~ ($name // 'World') },
+        user   => sub (:$id) { %(id => $id, name => "User$id") },
+        nested => sub { %(level2 => %(level3 => %(value => 42))) },
     ),
     Mutation => %(
         bump => sub (:$n) { $n + 1 },
     ),
 );
 
-sub make-service(Bool :$allow-get = True --> GraphQLService) {
-    GraphQLService.new(schema => $sdl, resolvers => %resolvers, :$allow-get);
+sub make-service(Bool :$allow-get = True, *%args --> GraphQLService) {
+    GraphQLService.new(schema => $sdl, resolvers => %resolvers, :$allow-get, |%args);
 }
 
 sub post-ctx($body, Str :$ct = 'application/json', :%extra-headers --> Context) {
@@ -223,6 +230,151 @@ subtest '真实 HTTP 集成' => {
     is (await $get.body)<data><hello>, 'Hello World', 'GET 查询结果';
 
     $server.stop;
+};
+
+subtest '查询深度限制' => {
+    my Str $deep = '{ nested { level2 { level3 { value } } } }';
+    my $s = make-service(max-depth => 3);
+    my $ctx = post-ctx(to-json(%(query => $deep)));
+    $s.handler.($ctx);
+    is $ctx.status, 400, '超深查询返回 400';
+    like payload($ctx)<errors>[0]<message>, /'depth 4'/, '报告实际深度';
+
+    my $ok = make-service(max-depth => 4);
+    my $good = post-ctx(to-json(%(query => $deep)));
+    $ok.handler.($good);
+    is $good.status, 200, '边界内查询 200';
+    is payload($good)<data><nested><level2><level3><value>, 42, '执行结果正确';
+
+    # fragment 展开也计入深度
+    my Str $frag = 'query { nested { ...F } } fragment F on Level1 { level2 { level3 { value } } }';
+    my $fctx = post-ctx(to-json(%(query => $frag)));
+    $s.handler.($fctx);
+    is $fctx.status, 400, 'fragment 同样受限';
+    like payload($fctx)<errors>[0]<message>, /'depth 4'/, 'fragment 展开后深度为 4';
+};
+
+subtest '查询复杂度限制' => {
+    my $s = make-service(max-complexity => 3);
+
+    my $ok = post-ctx(to-json(%(query => '{ user(id: 1) { id name } }')));
+    $s.handler.($ok);
+    is $ok.status, 200, '恰好 3 个字段放行';
+
+    my $big = post-ctx(to-json(%(query => '{ hello user(id: 1) { id name } }')));
+    $s.handler.($big);
+    is $big.status, 400, '4 个字段被拒绝';
+    like payload($big)<errors>[0]<message>, /'complexity 4'/, '报告实际复杂度';
+
+    # 别名各算一次
+    my $alias = post-ctx(to-json(%(query => '{ a: hello b: hello c: hello d: hello }')));
+    $s.handler.($alias);
+    is $alias.status, 400, '别名各自计数';
+};
+
+subtest '持久化查询：APQ 自动登记与执行' => {
+    my $s = make-service();
+    my Str $q = '{ hello(name: "APQ") }';
+    my Str $h = sha256-hex($q);
+
+    my $ctx = post-ctx(to-json(%(
+        query      => $q,
+        extensions => %(persistedQuery => %(sha256Hash => $h)),
+    )));
+    $s.handler.($ctx);
+    is $ctx.status, 200, '带 hash 的查询执行成功';
+    is payload($ctx)<data><hello>, 'Hello APQ', '结果正确';
+    ok $s.persisted-queries{$h}:exists, '已写入注册表';
+
+    my $hit = post-ctx(to-json(%(
+        extensions => %(persistedQuery => %(sha256Hash => $h)),
+    )));
+    $s.handler.($hit);
+    is $hit.status, 200, '仅 hash 请求 200';
+    is payload($hit)<data><hello>, 'Hello APQ', '命中注册表';
+
+    my $miss = post-ctx(to-json(%(
+        extensions => %(persistedQuery => %(sha256Hash => '0' x 64)),
+    )));
+    $s.handler.($miss);
+    is $miss.status, 200, '未知 hash 仍 200';
+    is payload($miss)<errors>[0]<message>, 'PersistedQueryNotFound', 'APQ 未找到';
+
+    my $bad = post-ctx(to-json(%(
+        query      => '{ hello }',
+        extensions => %(persistedQuery => %(sha256Hash => $h)),
+    )));
+    $s.handler.($bad);
+    is $bad.status, 400, 'hash 不匹配 400';
+    is payload($bad)<errors>[0]<message>, 'PersistedQueryHashMismatch', '错误信息';
+};
+
+subtest '持久化查询：只允许已注册' => {
+    my Str $q = '{ hello }';
+    my Str $h = sha256-hex($q);
+    my $s = make-service(persisted-only => True, persisted-queries => %($h => $q));
+
+    # 未注册的原始查询被拒绝
+    my $raw = post-ctx(to-json(%(query => '{ hello(name: "x") }')));
+    $s.handler.($raw);
+    is $raw.status, 400, '未注册查询被拒绝';
+    like payload($raw)<errors>[0]<message>, /persisted/, '错误信息';
+
+    # 已注册的原始查询放行（allowlist 语义）
+    my $known = post-ctx(to-json(%(query => $q)));
+    $s.handler.($known);
+    is $known.status, 200, '已注册查询放行';
+
+    # 仅 hash
+    my $hit = post-ctx(to-json(%(
+        extensions => %(persistedQuery => %(sha256Hash => $h)),
+    )));
+    $s.handler.($hit);
+    is $hit.status, 200, '仅 hash 命中';
+
+    # 未注册但 hash 正确
+    my Str $q2 = '{ hello(name: "new") }';
+    my Str $h2 = sha256-hex($q2);
+    my $new = post-ctx(to-json(%(
+        query      => $q2,
+        extensions => %(persistedQuery => %(sha256Hash => $h2)),
+    )));
+    $s.handler.($new);
+    is $new.status, 400, 'persisted-only 下不自动登记';
+    is payload($new)<errors>[0]<message>, 'Unknown persisted query hash.', '错误信息';
+};
+
+subtest '持久化查询：关闭自动登记' => {
+    my $s = make-service(:!allow-persisted-registration);
+    my Str $q = '{ hello }';
+    my Str $h = sha256-hex($q);
+    my $ctx = post-ctx(to-json(%(
+        query      => $q,
+        extensions => %(persistedQuery => %(sha256Hash => $h)),
+    )));
+    $s.handler.($ctx);
+    is $ctx.status, 200, '仍可执行';
+    nok $s.persisted-queries{$h}:exists, '未写入注册表';
+};
+
+subtest '持久化查询：GET extensions' => {
+    my Str $q = '{ hello(name: "GET") }';
+    my Str $h = sha256-hex($q);
+    my $s = make-service(persisted-queries => %($h => $q));
+
+    my $ctx = get-ctx('/graphql?extensions=' ~ enc(to-json(%(persistedQuery => %(sha256Hash => $h)))));
+    $s.handler.($ctx);
+    is $ctx.status, 200, 'GET 仅 extensions 200';
+    is payload($ctx)<data><hello>, 'Hello GET', '命中注册表';
+
+    # GET 仍拒绝 mutation
+    my Str $m = 'mutation { bump(n: 1) }';
+    my Str $mh = sha256-hex($m);
+    my $ms = make-service(persisted-queries => %($mh => $m));
+    my $mctx = get-ctx('/graphql?extensions=' ~ enc(to-json(%(persistedQuery => %(sha256Hash => $mh)))));
+    $ms.handler.($mctx);
+    is $mctx.status, 405, '持久化的 mutation 在 GET 下 405';
+    is $mctx.headers<allow>, 'POST', 'Allow: POST';
 };
 
 done-testing;

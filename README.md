@@ -78,7 +78,7 @@ raku -Ilib bin\myapp --port=3000
 raku -I<fire-fly 仓库>\lib -Ilib bin\myapp --port=3000
 ```
 
-要求：Rakudo（MoarVM）+ Cro::HTTP + Cro::WebSocket + JSON::Fast + Compress::Zlib::Raw + GraphQL。
+要求：Rakudo（MoarVM）+ Cro::HTTP + Cro::WebSocket + JSON::Fast + Compress::Zlib::Raw + GraphQL + Digest::SHA256::Native。
 
 ## 示例
 
@@ -458,14 +458,53 @@ $gql.install($app);                       # POST /graphql，默认同时注册 G
 $app.add('POST', '/api/graphql', $gql.handler);   # 也可自行挂载
 ```
 
-- POST 支持 `application/json`（`{query, variables, operationName}`）与 `application/graphql`（请求体即查询原文）；其他类型返回 415。
-- GET 从 `?query=&variables=<JSON>&operationName=` 读取；仅允许 `query` 操作，遇到 mutation / subscription 返回 405 + `Allow: POST`。
+- POST 支持 `application/json`（`{query, variables, operationName, extensions}`）与 `application/graphql`（请求体即查询原文）；其他类型返回 415。
+- GET 从 `?query=&variables=<JSON>&operationName=&extensions=<JSON>` 读取；仅允许 `query` 操作，遇到 mutation / subscription 返回 405 + `Allow: POST`。
 - `allow-get => False` 时只注册 POST，GET 与其他方法统一 405。
 - 请求校验失败（缺 `query`、JSON 非法、`variables` 不是对象等）返回 400，body 为 `{"errors":[{"message":...}]}`；执行阶段的 GraphQL 错误同样以 HTTP 200 返回，错误明细在 `errors` 中。
 - 解析器按 GraphQL 模块约定接收具名参数（如 `sub (:$name)`），不能用 `*%args` 捕获。
 - `GraphQLService.new(:schema-file('schema.graphql'))` 从文件载入 SDL，与 `:schema` 二选一。
 - `GraphQL::Schema` 内部保存 errors / session 状态，适配层用锁串行执行以规避并发串扰；高并发场景建议按 schema 分实例部署或在外层做限流。
 - `$gql.schema` 可拿到底层 `GraphQL::Schema`，便于测试或二次扩展。
+
+#### 查询限制
+
+```raku
+my $gql = GraphQLService.new(
+    :schema($sdl),
+    max-depth      => 8,     # 选择集最大嵌套层数，0 表示不限制
+    max-complexity => 200,   # 字段总数上限，0 表示不限制
+);
+```
+
+- 深度从根字段开始计为 1；复杂度按字段选择计数，别名各算一次，fragment 按展开计入。
+- 超限返回 400，body 为 `{"errors":[{"message":"Query depth 9 exceeds the maximum of 8."}]}`；GET / POST 一致。
+- 解析失败时不预检，仍由执行阶段返回 GraphQL 错误（HTTP 200），保持与未开启限制时一致。
+- 遍历设置 100000 字段的硬上限，避免嵌套 fragment 造成指数级展开；正常 schema 不会触发。
+
+#### 持久化查询（APQ）
+
+```raku
+my $gql = GraphQLService.new(
+    :schema($sdl),
+    resolvers => %resolvers,
+    persisted-queries => %(
+        'e3b0c442...' => '{ hello }',   # sha256 => 查询文本，可预注册
+    ),
+    allow-persisted-registration => True,  # 默认允许 APQ 自动登记
+    persisted-only               => False, # 开启后只接受已注册查询
+);
+
+$gql.register-persisted('{ user(id: 1) { id } }');  # 返回 sha256
+$gql.persisted-queries;                             # 当前注册表快照
+```
+
+- 客户端按 APQ 约定在 `extensions.persistedQuery.sha256Hash` 中携带查询的 SHA-256（小写十六进制）。
+- 同时发送 `query` 与 hash：服务端校验后执行，并在 `allow-persisted-registration` 开启（且非 `persisted-only`）时登记。
+- 只发 hash：命中注册表则执行；未知 hash 返回 HTTP 200 + `errors: [{message: "PersistedQueryNotFound"}]`，客户端可重发完整查询完成登记。
+- hash 与 query 不匹配返回 400 + `PersistedQueryHashMismatch`。
+- `persisted-only => True` 时原始查询必须命中注册表，否则 400；该模式下不会自动登记。
+- GET 通过 `?extensions=<JSON>` 使用同一套规则，仍只允许 query 操作。
 
 ### 指标（FireFly::Metrics）
 

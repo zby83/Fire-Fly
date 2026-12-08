@@ -2,6 +2,25 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.5.0 — GraphQL 工程化：查询限制与持久化查询
+
+### 新增
+
+- `max-depth` / `max-complexity`：查询深度与字段复杂度上限（0 表示不限制），fragment 按展开计入、别名各自计数，超限返回 400 并说明实际值与上限；遍历带 100000 字段硬上限，防止嵌套 fragment 指数展开。
+- APQ（自动持久化查询）：读取 `extensions.persistedQuery.sha256Hash`，支持预注册（`:persisted-queries`）、自动登记（`allow-persisted-registration`，默认开启）与 hash-only 执行。
+- `persisted-only => True`：生产白名单模式，只接受已注册查询，不自动登记。
+- POST 与 GET 均支持 `extensions`；未知 hash 返回 HTTP 200 + `PersistedQueryNotFound`，hash 与查询不匹配返回 400 + `PersistedQueryHashMismatch`。
+- 公开 `register-persisted($query)`（返回 sha256）与 `persisted-queries`（注册表快照）。
+
+### 变更
+
+- `META6.json` 新增依赖 `Digest::SHA256::Native`（APQ 哈希）。
+- README 补充查询限制与持久化查询用法；`t/28` 新增 6 个子测试（深度、复杂度、APQ 登记/命中/不匹配、白名单、关闭登记、GET extensions）。
+
+### 兼容性
+
+- 新能力均为可选参数，默认行为与 v1.4.0 一致；既有 API 不变。
+
 ## v1.4.0 — GraphQL 适配
 
 ### 新增
