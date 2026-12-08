@@ -15,9 +15,10 @@ class App is export {
     has Pipeline $!pipeline .= new;
     has Bool $!compiled = False;
 
-    # 传输层保护：请求体上限（字节）与读取超时（秒）
+    # 传输层保护：请求体上限（字节）、读取超时与整体请求超时（秒，0 关闭）
     has Int $.max-body-size is rw = 1048576;
     has Numeric $.body-timeout is rw = 30;
+    has Numeric $.request-timeout is rw = 0;
 
     method add(Str:D $method, Str:D $tmpl, &handler --> Nil) {
         $!router.add($method, $tmpl, &handler);
@@ -37,9 +38,10 @@ class App is export {
     method as-transform(--> Cro::Transform) {
         self.compile unless $!compiled;
         CroApplication.new(
-            app           => self,
-            max-body-size => $!max-body-size,
-            body-timeout  => $!body-timeout,
+            app             => self,
+            max-body-size   => $!max-body-size,
+            body-timeout    => $!body-timeout,
+            request-timeout => $!request-timeout,
         )
     }
 

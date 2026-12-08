@@ -1,0 +1,160 @@
+use Test;
+use lib 'lib';
+
+use Cro::HTTP::Request;
+use Cro::HTTP::Server;
+use Cro::WebSocket::Client;
+use FireFly::App;
+use FireFly::SSE;
+use FireFly::WebSocket;
+
+# ---- 适配层单元测试 ----
+
+subtest '默认关闭' => {
+    is App.new.request-timeout, 0, '默认 0（关闭）';
+};
+
+my $app = App.new(request-timeout => 0.2);
+$app.add('GET', '/fast', -> $ctx { $ctx.text('ok') });
+$app.add('GET', '/slow', -> $ctx { sleep 1.5; $ctx.text('late') });
+my $transform = $app.as-transform;
+
+my $off = App.new(request-timeout => 0);
+$off.add('GET', '/slow', -> $ctx { sleep 0.2; $ctx.text('done') });
+my $transform-off = $off.as-transform;
+
+sub mk-get(Str $target) {
+    Cro::HTTP::Request.new(method => 'GET', target => $target, http-version => '1.1')
+}
+
+sub run-adapter($t, $req) {
+    my @out;
+    my $supply = $t.transformer(Supply.from-list([$req]));
+    react {
+        whenever $supply -> $res { @out.push($res) }
+    }
+    @out
+}
+
+subtest '超过整体超时 → 503 + Connection: close' => {
+    my $t0 = now;
+    my @out = run-adapter($transform, mk-get('/slow'));
+    my $elapsed = now - $t0;
+    is @out.elems, 1, '只产出一个响应';
+    is @out[0].status, 503, '状态码 503';
+    is @out[0].body.result, 'Service Unavailable', 'body';
+    is @out[0].header('connection'), 'close', '连接关闭';
+    ok $elapsed < 1.0, "超时后快速返回（{$elapsed.round(0.01)}s）";
+};
+
+subtest '超时内完成 → 正常响应' => {
+    my @out = run-adapter($transform, mk-get('/fast'));
+    is @out.elems, 1, '只产出一个响应';
+    is @out[0].status, 200, '状态码 200';
+    is @out[0].body.result, 'ok', 'body';
+};
+
+subtest 'request-timeout 为 0 时关闭超时' => {
+    my @out = run-adapter($transform-off, mk-get('/slow'));
+    is @out.elems, 1, '只产出一个响应';
+    is @out[0].status, 200, '慢请求正常完成';
+    is @out[0].body.result, 'done', 'body';
+};
+
+# ---- 真实服务器集成测试 ----
+
+my $port = 19000 + (^1000).pick;
+
+my $sapp = App.new(request-timeout => 0.3);
+$sapp.add('GET', '/fast', -> $ctx { $ctx.text('pong') });
+$sapp.add('GET', '/slow', -> $ctx { sleep 1.5; $ctx.text('late') });
+$sapp.add('GET', '/events', -> $ctx {
+    my $events = Supply.interval(0.1).skip(1).head(6).map({ sse-event("tick\n") });
+    sse-response($ctx, $events);
+});
+$sapp.add('GET', '/ws', -> $ctx {
+    web-socket($ctx, -> $s {
+        $s.messages.tap: -> $m { $s.send($m ~~ Str ?? "echo:$m" !! $m) }
+    });
+});
+
+my $server = Cro::HTTP::Server.new(
+    host        => '127.0.0.1',
+    :$port,
+    application => $sapp.as-transform,
+);
+$server.start;
+
+sub raw-connect(Int $port) {
+    my $sock = await IO::Socket::Async.connect('127.0.0.1', $port);
+    my $text = '';
+    my $closed = Promise.new;
+    $sock.Supply(:bin).tap(
+        -> $buf { $text ~= $buf.decode('utf-8') },
+        done => { $closed.keep },
+        quit => -> $e { $closed.keep },
+    );
+    %( :$sock, :$text, :$closed, text => -> { $text } )
+}
+
+sub wait-until(&cond, Numeric $limit = 5 --> Bool) {
+    my $t0 = now;
+    until &cond() || now - $t0 > $limit {
+        await Promise.in(0.05);
+    }
+    &cond()
+}
+
+sub within(Promise $p, Numeric $limit = 5) {
+    await Promise.anyof($p, Promise.in($limit));
+    ($p.status ~~ Kept) ?? $p.result !! Nil
+}
+
+subtest '真实连接：超时返回 503 并关闭连接' => {
+    my %c = raw-connect($port);
+    my $t0 = now;
+    await %c<sock>.write("GET /slow HTTP/1.1\r\nHost: x\r\n\r\n".encode);
+    ok wait-until({ %c<text>().contains('503') }, 3), '收到 503';
+    ok (now - $t0) < 1.2, '未等待处理器执行完毕';
+    unlike %c<text>().lc, /'late'/, '迟到响应未下发';
+    ok wait-until({ %c<closed>.status ~~ Kept }, 3), '响应后关闭连接';
+};
+
+subtest '真实连接：正常请求不受影响' => {
+    my %c = raw-connect($port);
+    await %c<sock>.write("GET /fast HTTP/1.1\r\nHost: x\r\n\r\n".encode);
+    ok wait-until({ %c<text>().contains('pong') }), '收到 200 响应';
+    like %c<text>(), /'200'/, '状态行 200';
+};
+
+subtest 'SSE 长流不被整体超时中断' => {
+    my %s = raw-connect($port);
+    await %s<sock>.write(
+        "GET /events HTTP/1.1\r\nHost: x\r\nAccept: text/event-stream\r\n\r\n".encode
+    );
+    # 事件持续约 0.5s，超过 0.3s 的 request-timeout，仍应全部收到
+    ok wait-until({ %s<text>().comb('tick').elems >= 6 }, 5), '收齐全部 SSE 事件';
+};
+
+subtest 'WebSocket 会话跨越超时仍可收发' => {
+    my $ws = await Cro::WebSocket::Client.connect("ws://127.0.0.1:$port/ws");
+    my $inbox = Channel.new;
+    $ws.messages.tap: -> $m { $inbox.send($m) };
+
+    my $p1 = start { $inbox.receive };
+    $ws.send('hi');
+    my $m1 = within($p1);
+    is ($m1.defined ?? await $m1.body-text !! ''), 'echo:hi', '握手后回显正常';
+
+    # 空闲时间超过 request-timeout，会话不应被超时中断
+    await Promise.in(0.6);
+    my $p2 = start { $inbox.receive };
+    $ws.send('again');
+    my $m2 = within($p2);
+    is ($m2.defined ?? await $m2.body-text !! ''), 'echo:again', '超时后仍可收发';
+
+    await $ws.close;
+};
+
+$server.stop;
+done-testing;

@@ -72,6 +72,9 @@ class CroApplication does Cro::Transform is export {
     # 请求体上限（字节）与读取超时（秒）
     has Int $.max-body-size = 1048576;
     has Numeric $.body-timeout = 30;
+    # 整体请求超时（秒），默认 0 关闭；只覆盖到响应对象产出为止，不含流式 body 的持续时间。
+    # 开启后每个请求会占用一个工作线程与一个定时器，高吞吐场景可按需关闭。
+    has Numeric $.request-timeout = 0;
 
     method consumes(--> Cro::HTTP::Request) { Cro::HTTP::Request }
     method produces(--> Cro::HTTP::Response) { Cro::HTTP::Response }
@@ -82,26 +85,59 @@ class CroApplication does Cro::Transform is export {
                 my $cl = $request.header('content-length');
                 my $too-large = $cl.defined && $cl.trim ~~ /^\d+$/ && $cl.Int > $!max-body-size;
 
+                my $res;
                 if $too-large {
-                    emit self!error-response($request, 413, 'Payload Too Large');
+                    $res = self!error-response($request, 413, 'Payload Too Large');
                 }
-                elsif is-upgrade-request($request) {
-                    # 升级请求没有 HTTP body；原样交给应用完成握手
-                    emit $!app.handle($request, :body(Buf.new));
-                }
-                elsif !$request.has-body {
-                    emit $!app.handle($request, :body(Buf.new));
+                elsif is-upgrade-request($request) || !$request.has-body {
+                    # 升级请求没有 HTTP body；无 body 请求直接交给应用
+                    $res = self!run-app($request, Buf.new);
                 }
                 else {
                     my %r = self!read-body($request);
-                    given %r<status> {
-                        when 'ok'    { emit $!app.handle($request, :body(%r<body>)) }
-                        when 'large' { emit self!error-response($request, 413, 'Payload Too Large') }
-                        default      { emit self!error-response($request, 408, 'Request Timeout') }
+                    if %r<status> eq 'ok' {
+                        $res = self!run-app($request, %r<body>);
+                    }
+                    elsif %r<status> eq 'large' {
+                        $res = self!error-response($request, 413, 'Payload Too Large');
+                    }
+                    else {
+                        $res = self!error-response($request, 408, 'Request Timeout');
                     }
                 }
+
+                emit $res;
+                # 错误响应要求关闭连接时结束响应流，由 Cro 关闭底层 socket
+                done if ($res.header('connection') // '').lc.trim eq 'close';
             }
         }
+    }
+
+    # 执行应用并施加整体超时。
+    # 同步管道无法被抢占，只能放到工作线程执行；超时后先返回 503 并关闭连接，
+    # 迟到的响应对象直接丢弃（处理器可能仍在后台继续执行）。
+    method !run-app($request, $body --> Cro::HTTP::Response) {
+        return $!app.handle($request, :$body) unless $!request-timeout > 0;
+
+        my $work = start {
+            my %r;
+            try {
+                %r<response> = $!app.handle($request, :$body);
+                CATCH { default { %r<error> = $_ } }
+            }
+            %r
+        };
+
+        await Promise.anyof($work, Promise.in($!request-timeout));
+
+        if $work.status ~~ Kept {
+            my %r = $work.result;
+            .throw with %r<error>;
+            return %r<response>;
+        }
+        $work.cause.throw if $work.status ~~ Broken;
+
+        self!error-response($request, 503, 'Service Unavailable');
     }
 
     # 分块读取请求体；超限或超时立即停止

@@ -117,18 +117,29 @@ $app.add('POST', '/upload', -> $ctx {
 });
 ```
 
-### 请求体保护（FireFly::Adapter::Cro）
+### 传输层保护（FireFly::Adapter::Cro）
 
-适配层默认限制请求体大小并设置读取超时，避免慢速/超大请求耗尽内存：
+适配层限制请求体大小、请求体读取时长，并提供可选的整体请求超时，避免慢速/超大请求耗尽资源：
 
 ```raku
-my $app = App.new(max-body-size => 1048576, body-timeout => 30);
+my $app = App.new(
+    max-body-size   => 1048576,
+    body-timeout    => 30,
+    request-timeout => 30,      # 默认 0（关闭），建议生产环境开启
+);
 ```
 
 - `max-body-size`：整体请求体上限（字节），默认 1 MiB。`Content-Length` 超限直接返回 `413 Payload Too Large`；分块传输在累计读取过程中超限同样返回 413。
-- `body-timeout`：读取整个请求体的超时（秒），默认 30。超时返回 `408 Request Timeout`，并带 `Connection: close`。
+- `body-timeout`：读取整个请求体的超时（秒），默认 30。超时返回 `408 Request Timeout`。
+- `request-timeout`：整体请求超时（秒），默认 0 关闭。超时返回 `503 Service Unavailable`。
 
-超限/超时响应均为 `text/plain`，不会进入路由与中间件。
+超限/超时响应均为 `text/plain`，带 `Connection: close` 并结束该连接，不会进入路由与中间件。
+
+`request-timeout` 的边界与代价：
+
+- 只覆盖“请求进入 → 响应对象产出”，SSE、WebSocket 等流式响应在响应对象产出后继续传输，不受影响。
+- 同步管道无法被抢占，开启后每个请求在独立工作线程执行并配一个定时器；超时后迟到的响应直接丢弃，但处理器可能仍在后台继续执行（副作用不会回滚）。
+- 每请求多一次跨线程调度，本机 `GET /` 实测约 17% 吞吐损失（见后文基准），因此默认关闭；需要防止慢处理器拖垮服务时建议开启，例如 30 秒。
 
 ### JSON-RPC 2.0（FireFly::RPC::JSONRPC）
 
@@ -411,6 +422,8 @@ Cro::HTTP::Router 对照实现见 [bench/cro-baseline.raku](bench/cro-baseline.r
 
 结论：FireFly 吞吐约为 Cro::HTTP::Router 原生实现的 75%~82%，差额主要来自每请求的上下文组装、路由与中间件链；本次测量 Cro/MoarVM 单机上限约 2.4k rps（2026-12-08，Windows + Rakudo/MoarVM）。与 0.3.x 时期的旧数据相比绝对吞吐下降，同期 Cro 基线也下降约 10%，建议以本机实际复现结果为准。
 
+`request-timeout` 默认关闭，以上数据未开启；开启（30 秒）后每请求增加一个工作线程与定时器，同一脚本 `GET /` 实测约 1608 rps（关闭时 1935 rps）。
+
 ## 测试
 
 ```powershell
@@ -430,6 +443,7 @@ raku -Ilib t\13-context.rakutest
 raku -Ilib t\14-session.rakutest
 raku -Ilib t\15-keepalive.rakutest
 raku -Ilib t\16-keepalive-integration.rakutest
+raku -Ilib t\17-request-timeout.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：
@@ -447,4 +461,5 @@ CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-late
 - WebSocket 为单条连接内的帧级收发，不含房间/广播模型；需要广播请自行维护会话集合并调用 `send`。
 - 会话存储在进程内存中，多进程/重启不共享；需要分布式会话请替换存储实现。
 - Keep-Alive 为应用层空闲计时（按连接结束响应流），不修改 TCP socket 选项。
+- 整体请求超时为可选的每请求工作线程实现（同步管道无法抢占），默认关闭；超时后处理器可能仍在后台执行。
 - 单进程内未做多核调度，吞吐受 MoarVM/Cro 单实例限制。
