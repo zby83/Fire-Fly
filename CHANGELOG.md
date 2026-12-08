@@ -2,6 +2,13 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v0.12.1 — Linux 压缩兼容性修复
+
+### 修复
+
+- gzip 压缩改用 `compress2` 生成 zlib 流后手工封装 gzip 头与 CRC32/ISIZE。部分 Linux 发行版（如 Fedora 45 的 zlib-ng 兼容库）在 Cro 先加载系统 `libz.so.1` 后，`Compress::Zlib::Raw` 自带的同名库被动态链接器去重，`deflateInit2` / `inflateInit2` 返回 -2（`Z_STREAM_ERROR`），导致压缩中间件在 `zef install` 测试中返回 500。
+- `t/12-compression` 的解压助手在 `inflateInit2` 失败时回退到系统 `gzip -dc`，兼容上述环境。
+
 ## v0.12.0 — 生产化与发布准备
 
 ### 新增

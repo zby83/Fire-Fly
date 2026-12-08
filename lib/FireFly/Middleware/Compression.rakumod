@@ -4,27 +4,22 @@ use NativeCall;
 use Compress::Zlib::Raw;
 use FireFly::Status;
 
-my constant Z_OK             = Compress::Zlib::Raw::Z_OK;
-my constant Z_STREAM_END     = Compress::Zlib::Raw::Z_STREAM_END;
-my constant Z_FINISH         = Compress::Zlib::Raw::Z_FINISH;
-my constant Z_DEFLATED       = Compress::Zlib::Raw::Z_DEFLATED;
-my constant Z_DEFAULT_STRATEGY = Compress::Zlib::Raw::Z_DEFAULT_STRATEGY;
+my constant Z_OK = Compress::Zlib::Raw::Z_OK;
 
-# 用 raw deflate（windowBits = -15）压缩，再手工拼 gzip 头与 CRC32/ISIZE 尾部
+# 用 compress2 生成 zlib 流（2 字节头 + deflate 数据 + 4 字节 adler32），
+# 去掉头尾得到 raw deflate，再手工拼 gzip 头与 CRC32/ISIZE 尾部。
+# 不走 deflateInit2/deflate：部分 Linux 发行版（如 Fedora 的 zlib-ng 兼容库）
+# 会在 Cro 先加载系统 libz 后让自带的同名 libz 被去重，导致 Init 返回 -2。
 sub gzip-compress(Blob $data, Int :$level = 6 --> Blob) is export {
-    my $strm = z_stream.new;
-    my $rc = deflateInit2($strm, $level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
-    die "deflateInit2 failed: $rc" unless $rc == Z_OK;
-
-    my $cap = deflateBound($strm, $data.bytes) + 64;
+    my $cap = compressBound($data.bytes);
     my $out = buf8.allocate($cap);
-    $strm.set-input($data);
-    $strm.set-output($out);
-    $rc = deflate($strm, Z_FINISH);
-    deflateEnd($strm);
-    die "deflate failed: $rc" unless $rc == Z_STREAM_END;
+    my $len = CArray[long].new;
+    $len[0] = $cap;
+    my $rc = compress2($out, $len, $data, $data.bytes, $level);
+    die "compress2 failed: $rc" unless $rc == Z_OK;
 
-    my $raw = $out.subbuf(0, $cap - $strm.avail-out);
+    my $zlib = $out.subbuf(0, $len[0].Int);
+    my $raw = $zlib.subbuf(2, $zlib.bytes - 6);
     my $crc = crc32(0, nativecast(CArray[int8], $data), $data.bytes);
 
     # gzip 头：魔数、deflate、无附加字段、mtime=0、OS=255
