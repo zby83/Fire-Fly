@@ -881,6 +881,19 @@ raku -Ilib bench\grpc-web.raku --text      # base64 文本模式
 - 结束时的 `firefly_grpc_requests_total` / `firefly_grpc_stream_messages_total` 应与客户端统计一致，可用于校验指标记录路径。
 - text 模式服务端逐帧 base64，`decode-base64` 在纯 Raku 下约 20ms/次，吞吐显著低于二进制模式，这是 Base64 实现开销而非协议本身。
 
+复测数据（v1.11.0，2026-12-09，WSL2 Linux / Rakudo MoarVM，4 客户端，8s，payload 64B）：
+
+| 场景 | 吞吐 | mean | p50 | p99 | 错误 |
+| --- | --- | --- | --- | --- | --- |
+| 一元（binary） | 214.9 req/s | 15.30ms | 6.73ms | 110.21ms | 0 |
+| 服务端流（binary） | 21.5 stream/s（215 msg/s） | 31.80ms | 23.85ms | 130.04ms | 0 |
+| 一元（gzip 请求 + 响应） | 167.0 req/s | 18.14ms | 8.10ms | 103.45ms | 0 |
+| 服务端流（gzip 请求 + 响应） | 16.3 stream/s（163 msg/s） | 58.44ms | 30.18ms | 228.00ms | 0 |
+
+- 基准用 `Cro::HTTP::Client` 加 4 个客户端串行往返，测的是端到端时延而非服务端吞吐上限（吞吐 ≈ 客户端数 / mean）。
+- 64B 小消息启用 gzip 反而降低吞吐（一元 −22%、流式 −24%）：压缩开销大于节省的字节。实际部署应配合 v1.9.0 的 `gzip-min-size` 只压缩大消息。
+- 缓冲式客户端流与一元共用同一请求处理路径，`max-message-size` 逐帧生效；复测未见额外回归。
+
 ## WebSocket 基准
 
 [bench/ws.raku](bench/ws.raku) 在同一个进程里起一个 WebSocket 回显服务，多客户端并发按往返时延（RTT）统计吞吐与延迟分位，结束时打印服务端 WebSocket 指标：
@@ -893,7 +906,7 @@ raku -Ilib bench\ws.raku --binary --payload-size=1024 --clients=8
 - 服务端 `GET /ws` 原样回显文本/二进制消息；每个客户端连接内串行发送并等待回显，统计 `msg/s`、带宽与 RTT 分位。
 - `--payload-size` 调整单条消息字节数，`--binary` 切换二进制帧（默认文本帧）。
 - 等待回显带 5 秒超时，超时或发送失败计为错误并自动重连；`connections` / `reconnects` 可观察重连情况。
-- 结束时的 `firefly_ws_connections` / `firefly_ws_messages_total{direction}` 应与客户端统计一致，可用于校验指标记录路径。本机参考：4 客户端、2 秒，约 0.9k~1.0k 往返/s，p99 约 23ms。
+- 结束时的 `firefly_ws_connections` / `firefly_ws_messages_total{direction}` 应与客户端统计一致，可用于校验指标记录路径。本机参考：4 客户端、2 秒，约 0.9k~1.0k 往返/s，p99 约 23ms；v1.11.0 复测（WSL2、4 客户端、8s、64B）约 1193 msg/s，mean 3.09ms，p99 45.07ms，0 错误。
 
 ## 长稳测试
 
@@ -909,6 +922,7 @@ raku -Ilib bench\soak.raku --duration=60 --ws-clients=4 --sse-clients=2 --mcp-cl
 - 服务端每 0.2 秒向 `soak` 主题发布事件；`--interval` 是 WS 客户端的发送间隔（默认 0.2 秒）。
 - 结束时打印各项客户端统计与 `$registry.render` 的服务端指标快照。
 - 验收标准：三类客户端错误数为 0、SSE 缺口为 0、结束时 `firefly_ws_connections` / `firefly_sse_connections` / `firefly_mcp_sessions` 均为 0。
+- v1.11.0 复测（WSL2，12s，`--interval=0.1`）：WS 收发各 412 条、SSE 111 个事件、MCP 16 次调用，`ws-errors` / `sse-errors` / `mcp-errors` 与 `sse-gaps` 全为 0；期间分别触发 12/6/14 次重连，均恢复，结束时三类连接指标归零。
 
 ## 测试
 
