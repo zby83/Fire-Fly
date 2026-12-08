@@ -149,7 +149,29 @@ $app.add('GET', '/events', -> $ctx {
 
 长连接建议开启心跳：`sse-response($ctx, $events, keepalive => 15)`。
 心跳是 SSE 注释行（`: keepalive`），不会触发客户端事件；事件 Supply 结束后心跳自动停止。
-客户端断开后可直接重连（每次 GET 都是新的流），Broker 模式请自行按 `Last-Event-ID` 补发。
+客户端断开后可直接重连（每次 GET 都是新的流）。
+
+### SSE Broker（FireFly::SSE::Broker）
+
+`SSEBroker` 按主题管理订阅者与事件历史，重连时自动按 `Last-Event-ID` 补发：
+
+```raku
+use FireFly::SSE::Broker;
+
+my $broker = SSEBroker.new(history => 128);   # 每个主题保留的历史事件数
+
+$app.add('GET', '/events', -> $ctx { $broker.stream($ctx, 'news', keepalive => 15) });
+$app.add('POST', '/news', -> $ctx {
+    $broker.publish('news', $ctx.body-text, event => 'news');
+    $ctx.text('ok', :status(201))
+});
+```
+
+- `publish($topic, $data, :$event, :$id)`：未指定 `:id` 时按主题分配单调递增 id；同一主题的所有订阅者都会收到。
+- `subscribe($topic, :$last-event-id)`：返回事件 Supply。`Last-Event-ID` 为数字时，补发该 id 之后仍保留的历史事件；id 已被淘汰则补发当前保留的全部历史；未携带或非数字时不补发，只收实时事件。
+- `stream($ctx, $topic, :$keepalive)`：`subscribe` + `sse-response` 的组合，自动读取请求头 `Last-Event-ID`。
+- `history => 0` 关闭历史保留（纯广播）；订阅者断开后自动从主题中移除。
+
 
 ### 访问日志（FireFly::Middleware::AccessLog）
 

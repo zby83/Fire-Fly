@@ -29,6 +29,14 @@ class Context is export {
 
     method headers(--> Hash) { %!headers }
 
+    # 读取请求头；无底层请求或头不存在时返回 ''
+    method request-header(Str:D $name --> Str) {
+        my $r = $!request;
+        return '' without $r;
+        my $v = $r.header($name);
+        $v.defined ?? $v.Str !! ''
+    }
+
     # 请求体按 UTF-8 解码；空请求体返回 ''
     method body-text(--> Str) {
         my $b = $!request-body;

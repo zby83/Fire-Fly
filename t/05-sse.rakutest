@@ -4,6 +4,20 @@ use lib 'lib';
 use FireFly::Status;
 use FireFly::Context;
 use FireFly::SSE;
+use FireFly::SSE::Broker;
+
+# 从 Supply 收集至多 $n 个事件；超时后返回已收到的部分
+sub collect(Supply $s, Int $n, Numeric $timeout = 3 --> List) {
+    my @got;
+    react {
+        whenever $s -> $e {
+            @got.push: $e;
+            done if @got.elems >= $n;
+        }
+        whenever Promise.in($timeout) { done }
+    }
+    @got.List
+}
 
 subtest '单行 data' => {
     is sse-event('hello'), "data: hello\n\n", '基本格式';
@@ -65,6 +79,98 @@ subtest 'keepalive 心跳' => {
     ok !$timed-out, '事件流结束后自动关闭';
     is @got.grep(*.contains('data:')).elems, 2, '两条数据帧';
     ok @got.grep(*.contains(': keepalive')).elems > 0, '至少一次心跳';
+};
+
+subtest 'Broker 广播' => {
+    my $broker = SSEBroker.new;
+    my $a = $broker.subscribe('news');
+    my $b = $broker.subscribe('news');
+    is $broker.subscriber-count('news'), 2, '两个订阅者已登记';
+
+    $broker.publish('news', 'hello', event => 'greet');
+
+    my @a = collect($a, 1);
+    my @b = collect($b, 1);
+    is @a.elems, 1, '订阅者 A 收到一条';
+    is @a[0]<data>, 'hello', '订阅者 A 数据';
+    is @a[0]<event>, 'greet', '事件名保留';
+    is @a[0]<id>, '1', '自动分配 id';
+    is @b.elems, 1, '订阅者 B 收到一条';
+    is @b[0]<data>, 'hello', '订阅者 B 数据';
+
+    sleep 0.2;
+    is $broker.subscriber-count('news'), 0, '流关闭后清理订阅';
+};
+
+subtest 'Last-Event-ID 补发' => {
+    my $broker = SSEBroker.new;
+    $broker.publish('n', 'one');
+    $broker.publish('n', 'two');
+    $broker.publish('n', 'three');
+
+    my $s = $broker.subscribe('n', last-event-id => '2');
+    my @got = collect($s, 5, 0.3);
+    is @got.elems, 1, '只补发 id > 2 的事件';
+    is @got[0]<data>, 'three', '补发内容';
+    is @got[0]<id>, '3', '补发事件保留 id';
+};
+
+subtest 'Last-Event-ID 未命中' => {
+    my $broker = SSEBroker.new(history => 2);
+    $broker.publish('n', 'one');
+    $broker.publish('n', 'two');
+    $broker.publish('n', 'three');
+
+    my $s = $broker.subscribe('n', last-event-id => '1');
+    my @got = collect($s, 5, 0.3);
+    is @got.map(*<data>).join(','), 'two,three', '只补发仍在历史中的事件';
+};
+
+subtest '无 Last-Event-ID' => {
+    my $broker = SSEBroker.new;
+    $broker.publish('n', 'old');
+
+    my $s = $broker.subscribe('n');
+    $broker.publish('n', 'new');
+
+    my @got = collect($s, 5, 0.3);
+    is @got.elems, 1, '不补发历史';
+    is @got[0]<data>, 'new', '只收实时事件';
+};
+
+subtest '历史超限淘汰' => {
+    my $broker = SSEBroker.new(history => 2);
+    $broker.publish('n', 'v1');
+    $broker.publish('n', 'v2');
+    $broker.publish('n', 'v3');
+    $broker.publish('n', 'v4');
+
+    my $s = $broker.subscribe('n', last-event-id => '0');
+    my @got = collect($s, 5, 0.3);
+    is @got.map(*<data>).join(','), 'v3,v4', '只保留最近两条历史';
+};
+
+subtest 'stream 读取 Last-Event-ID' => {
+    class FakeRequest {
+        has %.h;
+        method header($name) { %!h{$name.lc} }
+    }
+
+    my $broker = SSEBroker.new;
+    $broker.publish('n', 'one');
+    $broker.publish('n', 'two');
+
+    my $ctx = Context.new(request => FakeRequest.new(h => %(last-event-id => '1')));
+    my $st = $broker.stream($ctx, 'n');
+
+    is $st, Continue, '返回 Continue';
+    like $ctx.content-type, /'text/event-stream'/, 'content-type';
+    ok $ctx.body ~~ Supply, 'body 是流式 Supply';
+
+    my @got = collect($ctx.body, 5, 0.5);
+    my $text = @got.map({ $_ ~~ Blob ?? $_.decode !! $_.Str }).join;
+    like $text, /"id: 2"\n"data: two"/, '按请求头补发';
+    unlike $text, /"data: one"/, '不补发已确认的事件';
 };
 
 done-testing;

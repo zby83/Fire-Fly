@@ -15,6 +15,7 @@
     "FireFly::RPC::JSONRPC": "lib/FireFly/RPC/JSONRPC.rakumod",
     "FireFly::MCP": "lib/FireFly/MCP.rakumod",
     "FireFly::SSE": "lib/FireFly/SSE.rakumod",
+    "FireFly::SSE::Broker": "lib/FireFly/SSE/Broker.rakumod",
     "FireFly::Middleware::AccessLog": "lib/FireFly/Middleware/AccessLog.rakumod"
   },
   "bin": [
