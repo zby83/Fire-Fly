@@ -1,8 +1,8 @@
 {
   "name": "FireFly",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "authors": ["Rakuish"],
-  "auth": "gitee:skyter10086",
+  "auth": "zef:skyter10086",
   "license": "Artistic-2.0",
   "description": "A small, Cro-based web framework with an onion pipeline and segment-based routing.",
   "provides": {
