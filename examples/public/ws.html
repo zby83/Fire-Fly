@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FireFly WebSocket 广播</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <style>
+    #status { font-weight: bold; }
+    #log { list-style: none; padding: 0; max-height: 360px; overflow-y: auto; }
+    #log li { padding: 2px 0; }
+    #log .system { color: #666; font-style: italic; }
+    #form { display: flex; gap: 8px; margin-top: 12px; }
+    #text { flex: 1; }
+  </style>
+</head>
+<body>
+  <h1>FireFly WebSocket 广播</h1>
+  <p>连接状态：<span id="status">未连接</span></p>
+  <p>打开多个浏览器标签页即可看到彼此发送的消息。</p>
+
+  <form id="form">
+    <input id="text" type="text" placeholder="输入消息后回车发送" autocomplete="off" disabled>
+    <button type="submit" disabled>发送</button>
+  </form>
+
+  <ul id="log"></ul>
+
+  <script>
+    const statusEl = document.getElementById('status');
+    const logEl = document.getElementById('log');
+    const formEl = document.getElementById('form');
+    const textEl = document.getElementById('text');
+    const buttonEl = formEl.querySelector('button');
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    let ws = null;
+    let retry = 0;
+
+    function append(text, cls) {
+      const li = document.createElement('li');
+      if (cls) li.className = cls;
+      li.textContent = text;
+      logEl.appendChild(li);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function connect() {
+      statusEl.textContent = '连接中…';
+      ws = new WebSocket(proto + '//' + location.host + '/ws');
+
+      ws.addEventListener('open', () => {
+        retry = 0;
+        statusEl.textContent = '已连接';
+        textEl.disabled = false;
+        buttonEl.disabled = false;
+        textEl.focus();
+      });
+
+      ws.addEventListener('message', (ev) => {
+        let msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          append(ev.data);
+          return;
+        }
+        if (msg.type === 'system') {
+          append(msg.text, 'system');
+        } else {
+          append('用户 #' + msg.from + '：' + msg.text);
+        }
+      });
+
+      ws.addEventListener('close', () => {
+        statusEl.textContent = '已断开，正在重连…';
+        textEl.disabled = true;
+        buttonEl.disabled = true;
+        const delay = Math.min(30000, 500 * Math.pow(2, retry++));
+        setTimeout(connect, delay);
+      });
+    }
+
+    formEl.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const text = textEl.value.trim();
+      if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(text);
+      textEl.value = '';
+    });
+
+    connect();
+  </script>
+</body>
+</html>

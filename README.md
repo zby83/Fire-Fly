@@ -55,7 +55,7 @@ react { whenever signal(SIGINT) { $server.stop; done } }
 
 ## 示例
 
-仓库自带一个可直接运行的示例应用 [examples/MyApp.rakumod](examples/MyApp.rakumod)，演示路由、JSON、表单、会话、中间件、静态文件与指标端点：
+仓库自带一个可直接运行的示例应用 [examples/MyApp.rakumod](examples/MyApp.rakumod)，演示路由、JSON、表单、会话、中间件、静态文件、指标端点与 WebSocket 广播：
 
 ```powershell
 raku -Ilib -Iexamples bin\firefly --port=3000 MyApp
@@ -72,6 +72,9 @@ raku -Ilib -Iexamples bin\firefly --port=3000 MyApp
 | `POST /login` | 表单 `user=alice`，写入会话并下发 Cookie |
 | `GET /me` | 读取当前会话中的用户 |
 | `GET /static/index.html` | `examples/public` 下的静态文件，附带 `style.css` |
+| `GET /static/ws.html` | WebSocket 广播演示页（多标签页互发消息） |
+| `GET /ws` | WebSocket 升级端点，文本消息以 JSON 广播给所有连接 |
+| `GET /ws/clients` | 当前 WebSocket 连接数（JSON） |
 | `GET /metrics` | Prometheus 文本格式指标 |
 
 会话流程：
@@ -458,7 +461,7 @@ CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-late
 
 - 无原生 gRPC / GraphQL / Protobuf 支持。
 - 路由器仅段匹配 + 约束白名单，不支持运行时正则。
-- WebSocket 为单条连接内的帧级收发，不含房间/广播模型；需要广播请自行维护会话集合并调用 `send`。
+- WebSocket 为单条连接内的帧级收发，不含房间/广播模型；需要广播请自行维护会话集合并调用 `send`，可参考示例应用的 `/ws` 广播实现。
 - 会话存储在进程内存中，多进程/重启不共享；需要分布式会话请替换存储实现。
 - Keep-Alive 为应用层空闲计时（按连接结束响应流），不修改 TCP socket 选项。
 - 整体请求超时为可选的每请求工作线程实现（同步管道无法抢占），默认关闭；超时后处理器可能仍在后台执行。

@@ -1,0 +1,94 @@
+use Test;
+use lib 'lib';
+use lib 'examples';
+
+use JSON::Fast;
+use Cro::HTTP::Client;
+use Cro::HTTP::Server;
+use Cro::WebSocket::Client;
+use MyApp;
+
+# 用示例应用验证 WebSocket 广播：双客户端互收、离开通知与集合清理。
+my $port = 19000 + (^1000).pick;
+my $app = app();
+my $server = Cro::HTTP::Server.new(
+    host        => '127.0.0.1',
+    :$port,
+    application => $app.as-transform,
+);
+$server.start;
+
+my $base = "http://127.0.0.1:$port";
+
+sub connect-client(Str $path --> List) {
+    my $conn = await Cro::WebSocket::Client.new(uri => "ws://127.0.0.1:$port$path").connect;
+    my $inbox = Channel.new;
+    $conn.messages.tap: -> $m {
+        my $blob = await $m.body-blob;
+        $inbox.send: $m.is-text ?? $blob.decode('utf-8') !! $blob;
+    };
+    ($conn, $inbox)
+}
+
+# 取一条 JSON 消息；超时返回 Nil
+sub recv-json($inbox, :$timeout = 5 --> Any) {
+    my $p = start { $inbox.receive };
+    await Promise.anyof($p, Promise.in($timeout));
+    return Nil unless $p.status ~~ Kept;
+    my $text = $p.result;
+    return Nil unless $text ~~ Str;
+    try from-json($text)
+}
+
+sub client-count(--> Int) {
+    my $res = await Cro::HTTP::Client.get("$base/ws/clients");
+    my %j = from-json(await $res.body-text);
+    %j<clients>.Int
+}
+
+my ($a, $a-in) = connect-client('/ws');
+is client-count(), 1, '第一个连接已登记';
+
+my %join-a0 = recv-json($a-in);
+is %join-a0<type>, 'system', 'A 收到自己的加入通知';
+like %join-a0<text>, /'加入'/, '加入通知文案';
+
+my ($b, $b-in) = connect-client('/ws');
+is client-count(), 2, '第二个连接已登记';
+
+my %join-a1 = recv-json($a-in);
+is %join-a1<type>, 'system', 'A 收到 B 的加入通知';
+like %join-a1<text>, /'加入'/, 'A 侧加入通知文案';
+
+my %join-b0 = recv-json($b-in);
+is %join-b0<type>, 'system', 'B 收到自己的加入通知';
+
+$a.send('hello-broadcast');
+
+my %msg-a = recv-json($a-in);
+is %msg-a<type>, 'message', 'A 收到广播消息';
+is %msg-a<text>, 'hello-broadcast', 'A 侧消息内容正确';
+
+my %msg-b = recv-json($b-in);
+is %msg-b<type>, 'message', 'B 收到广播消息';
+is %msg-b<text>, 'hello-broadcast', 'B 侧消息内容正确';
+is %msg-b<from>, %msg-a<from>, '两端来源 id 一致';
+
+# B 断开：A 收到离开通知，连接集合清理为 1
+await $b.close;
+
+my %leave = recv-json($a-in);
+is %leave<type>, 'system', 'A 收到离开通知';
+like %leave<text>, /'离开'/, '离开通知文案';
+
+my $count = 2;
+for ^40 {
+    $count = client-count();
+    last if $count == 1;
+    sleep 0.05;
+}
+is $count, 1, '断开后连接被清理';
+
+await $a.close;
+$server.stop;
+done-testing;

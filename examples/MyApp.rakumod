@@ -1,5 +1,6 @@
 unit module MyApp;
 
+use JSON::Fast;
 use FireFly::App;
 use FireFly::Metrics;
 use FireFly::Middleware::CORS;
@@ -7,12 +8,28 @@ use FireFly::Middleware::Compression;
 use FireFly::Middleware::Metrics;
 use FireFly::Session;
 use FireFly::Static;
+use FireFly::WebSocket;
 
 # 示例应用：路由、JSON、中间件、静态文件、指标端点。
 # 运行：raku -Ilib -Iexamples bin/firefly --port=3000 MyApp
 sub app is export {
     my $registry = MetricsRegistry.new;
     my $public = $?FILE.IO.parent.add('public');
+
+    # WebSocket 广播：Lock 保护会话集合（框架本身不含房间/广播模型）
+    my $ws-lock = Lock.new;
+    my %ws-clients;   # 递增 id => WebSocketSession
+    my $ws-seq = 0;
+
+    my sub ws-broadcast(%msg --> Nil) {
+        my Str $text = to-json(%msg, :!pretty);
+        my @clients = $ws-lock.protect: { %ws-clients.values.List };
+        .send($text) for @clients;
+    }
+
+    my sub ws-system(Str $text --> Nil) {
+        ws-broadcast(%(type => 'system', text => $text));
+    }
 
     my $app = App.new;
 
@@ -27,6 +44,7 @@ sub app is export {
     <li><a href="/hello/firefly">/hello/{name}</a></li>
     <li><a href="/users/42">/users/{id:int}</a></li>
     <li><a href="/static/index.html">/static/index.html</a></li>
+    <li><a href="/static/ws.html">/static/ws.html（WebSocket 广播演示）</a></li>
     <li><a href="/metrics">/metrics</a></li>
   </ul>
 </body>
@@ -63,6 +81,41 @@ HTML
 
     # 静态文件：public 目录相对本模块定位，不依赖启动时的工作目录
     $app.add('GET', '/static/{*path}', static-files(root => $public.Str));
+
+    # WebSocket 广播：连接分配递增 id，文本消息以 JSON 形式广播给所有连接
+    $app.add('GET', '/ws', -> $ctx {
+        web-socket($ctx, -> $session {
+            my $id = $ws-lock.protect: { ++$ws-seq };
+            my $joined = $ws-lock.protect: {
+                %ws-clients{$id} = $session;
+                %ws-clients.elems;
+            };
+            ws-system("用户 #$id 加入，当前 $joined 人");
+
+            $session.messages.tap: -> $m {
+                ws-broadcast(%(
+                    type => 'message',
+                    from => $id,
+                    text => ($m ~~ Str ?? $m !! '[binary]'),
+                ));
+            };
+
+            # 会话结束（对端关闭或本地 close）后从集合中移除
+            start {
+                await $session.closed-promise;
+                my $left = $ws-lock.protect: {
+                    %ws-clients{$id}:delete;
+                    %ws-clients.elems;
+                };
+                ws-system("用户 #$id 离开，当前 $left 人");
+            }
+        }, heartbeat => 15);
+    });
+
+    # 调试端点：当前 WebSocket 连接数
+    $app.add('GET', '/ws/clients', -> $ctx {
+        $ctx.json({ clients => $ws-lock.protect: { %ws-clients.elems } })
+    });
 
     $app.add('GET', '/metrics', metrics-endpoint($registry));
 
