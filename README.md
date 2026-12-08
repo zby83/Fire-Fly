@@ -415,7 +415,7 @@ $grpc.install($app);                  # 默认接管 POST /{*grpc-path}
 - 错误码：处理器异常 13（INTERNAL），方法不存在 12（UNIMPLEMENTED），非法请求帧 13，超过 `max-message-size` 为 8（RESOURCE_EXHAUSTED），deadline 超时 4（DEADLINE_EXCEEDED）；gRPC 级错误仍使用 HTTP 200，状态在 trailer 中。
 - 处理器可抛出 `GRPCError.new(:status(5), :message('not found'))` 指定错误状态与消息，一元与流式都会沿用。
 - `GRPCWeb.new(:max-message-size(1_048_576))` 限制入站一元消息与服务端流单条消息大小；0 表示不限制。压缩请求按解压后的消息大小计算。
-- 消息压缩：请求头 `grpc-encoding: gzip` 时，带 `0x01` 标志的数据帧按 gzip 解压；响应根据 `grpc-accept-encoding` 协商，客户端接受 gzip 时设置 `grpc-encoding: gzip` 并给每条数据帧置 `0x01`。服务端始终声明 `grpc-accept-encoding: identity,gzip`；不支持的编码返回 12，gzip 解压失败返回 13。Linux 上解压直接绑定系统 zlib 的 `inflateInit2_` / `inflate`（避开 Cro 先加载系统 libz 后 `Compress::Zlib::Raw` 自带 `inflate` 段错误的问题），初始化失败时回退到 `gzip -dc`；Windows 走原生 `inflate`。
+- 消息压缩：请求头 `grpc-encoding: gzip` 时，带 `0x01` 标志的数据帧按 gzip 解压；响应根据 `grpc-accept-encoding` 协商，客户端接受 gzip 时设置 `grpc-encoding: gzip` 并给每条数据帧置 `0x01`。服务端始终声明 `grpc-accept-encoding: identity,gzip`；不支持的编码返回 12，gzip 解压失败返回 13。Linux 上解压直接绑定系统 zlib 的 `inflateInit2_` / `inflate`（避开 Cro 先加载系统 libz 后 `Compress::Zlib::Raw` 自带 `inflate` 段错误的问题），初始化失败时回退到 `gzip -dc`；Windows 走原生 `inflate`。`GRPCWeb.new(:gzip-min-size(N))` 可指定响应压缩的最小消息字节数（默认 0 表示总是压缩），小消息场景可跳过压缩以节省 CPU。
 - deadline：请求头 `grpc-timeout`（`H`/`M`/`S`/`m`/`u`/`n`，最多 8 位整数）解析为截止时刻，写入 `$ctx.attrs<grpc-deadline>`（`Instant`）与 `$ctx.attrs<grpc-timeout>`（秒）；请求到达时已过期、或处理器同步执行期间超时返回 4，服务端流到点截断并以 4 收尾。格式非法返回 13；`grpc-timeout-seconds` 助手可用于自行解析。
 - 传入 `:metrics($registry)` 后记录 `firefly_grpc_requests_total{method,status}`、`firefly_grpc_request_duration_seconds{method}`、`firefly_grpc_stream_messages_total{method}`。
 - `install($app, :prefix('/grpc'))` 可把路由收窄到 `/grpc/...`，避免默认的 `POST /{*grpc-path}` 接管全部 POST。

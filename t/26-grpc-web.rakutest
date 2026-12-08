@@ -330,6 +330,46 @@ subtest 'gzip 响应压缩（text 模式）' => {
     is gzip-decompress(@data[0]<data>).decode, 'pong', '解码并解压后一致';
 };
 
+subtest '响应压缩阈值' => {
+    my $g = GRPCWeb.new(:gzip-min-size(16));
+    $g.add('demo.Echo/Echo', -> Blob $req, $ctx { $req });
+    my $h = $g.handler;
+
+    my $small = make-ctx('/demo.Echo/Echo', grpc-frame('ping'.encode),
+                         headers => %(grpc-accept-encoding => 'gzip'));
+    $h($small);
+    nok ($small.headers<grpc-encoding>:exists), '小消息不声明 gzip';
+    my @small-data = data-frames($small);
+    is @small-data[0]<flag> +& 0x01, 0, '小消息不压缩';
+    is @small-data[0]<data>.decode, 'ping', '小消息按原文返回';
+
+    my Str $big-text = 'y' x 64;
+    my $big = make-ctx('/demo.Echo/Echo', grpc-frame($big-text.encode),
+                       headers => %(grpc-accept-encoding => 'gzip'));
+    $h($big);
+    is $big.headers<grpc-encoding>, 'gzip', '达到阈值的消息声明 gzip';
+    my @big-data = data-frames($big);
+    is @big-data[0]<flag> +& 0x01, 0x01, '达到阈值的消息压缩';
+    is gzip-decompress(@big-data[0]<data>).decode, $big-text, '解压后负载一致';
+};
+
+subtest '流式响应压缩阈值' => {
+    my $g = GRPCWeb.new(:gzip-min-size(16));
+    $g.add('demo.Echo/Stream', -> Blob $req, $ctx {
+        Supply.from-list(['a'.encode, 'y' x 64])
+    });
+    my $ctx = make-ctx('/demo.Echo/Stream', grpc-frame(Buf.new),
+                       headers => %(grpc-accept-encoding => 'gzip'));
+    $g.handler()($ctx);
+
+    my @data = grpc-parse-frames(collect-body($ctx.body)).grep({ ($_<flag> +& 0x80) == 0 });
+    is @data.elems, 2, '两条消息';
+    is @data[0]<flag> +& 0x01, 0, '小消息不压缩';
+    is @data[0]<data>.decode, 'a', '小消息按原文输出';
+    is @data[1]<flag> +& 0x01, 0x01, '大消息压缩';
+    is gzip-decompress(@data[1]<data>).decode, 'y' x 64, '大消息解压一致';
+};
+
 subtest '服务端流 gzip 响应' => {
     my $g = GRPCWeb.new;
     $g.add('demo.Echo/Stream', -> Blob $req, $ctx {

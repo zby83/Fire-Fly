@@ -138,14 +138,19 @@ class GRPCWeb is export {
     has %!handlers;
     has Str $!prefix = '';
     has Int $!max-message-size = 0;
+    has Int $!gzip-min-size = 0;
     has MetricsRegistry $!metrics;
     has Str $!requests-metric = '';
     has Str $!duration-metric = '';
     has Str $!stream-metric = '';
 
-    # :max-message-size 为 0 表示不限制（单位：字节）；传入 :metrics 后记录 gRPC-Web 指标。
-    submethod TWEAK(Int :$max-message-size = 0, MetricsRegistry :$metrics, Str :$metrics-prefix = 'firefly') {
+    # :max-message-size 为 0 表示不限制（单位：字节）；
+    # :gzip-min-size 为响应 gzip 压缩的最小消息字节数，0 表示不设阈值；
+    # 传入 :metrics 后记录 gRPC-Web 指标。
+    submethod TWEAK(Int :$max-message-size = 0, Int :$gzip-min-size = 0,
+                    MetricsRegistry :$metrics, Str :$metrics-prefix = 'firefly') {
         $!max-message-size = $max-message-size;
+        $!gzip-min-size = $gzip-min-size;
         $!metrics = $metrics;
         return without $metrics;
         $!requests-metric = "{$metrics-prefix}_grpc_requests_total";
@@ -337,11 +342,12 @@ class GRPCWeb is export {
 
     method !unary-response($ctx, Blob $payload, Bool $text, Bool $gzip, Str $method,
                            Instant $start --> Status) {
-        my Blob $wire = $gzip ?? gzip-compress($payload) !! $payload;
+        my Bool $use-gzip = $gzip && $payload.bytes >= $!gzip-min-size;
+        my Blob $wire = $use-gzip ?? gzip-compress($payload) !! $payload;
         my Buf $body = Buf.new;
-        $body.append: grpc-frame($wire, :flag($gzip ?? 0x01 !! 0));
+        $body.append: grpc-frame($wire, :flag($use-gzip ?? 0x01 !! 0));
         $body.append: grpc-trailer-frame(0);
-        my $st = self!write-body($ctx, $body, $text, :encoding($gzip ?? 'gzip' !! ''));
+        my $st = self!write-body($ctx, $body, $text, :encoding($use-gzip ?? 'gzip' !! ''));
         self!record($method, 0, $start);
         $st
     }
@@ -394,8 +400,9 @@ class GRPCWeb is export {
                             }
                             else {
                                 $sent++;
-                                my Blob $wire = $gzip ?? gzip-compress($b) !! $b;
-                                $frames.emit(wrap(grpc-frame($wire, :flag($gzip ?? 0x01 !! 0))));
+                                my Bool $use-gzip = $gzip && $b.bytes >= $!gzip-min-size;
+                                my Blob $wire = $use-gzip ?? gzip-compress($b) !! $b;
+                                $frames.emit(wrap(grpc-frame($wire, :flag($use-gzip ?? 0x01 !! 0))));
                             }
                         }
                     }
