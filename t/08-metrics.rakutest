@@ -1,0 +1,87 @@
+use Test;
+use lib 'lib';
+
+use Cro::HTTP::Request;
+use FireFly::Status;
+use FireFly::Context;
+use FireFly::App;
+use FireFly::Metrics;
+use FireFly::Middleware::Metrics;
+
+subtest '计数器与标签' => {
+    my $m = MetricsRegistry.new;
+    $m.counter('http_requests_total', help => 'Total requests');
+    $m.inc('http_requests_total');
+    $m.inc('http_requests_total', by => 2, method => 'GET', status => '200');
+
+    my $text = $m.render;
+    like $text, /'# HELP http_requests_total Total requests'/, 'HELP 行';
+    like $text, /'# TYPE http_requests_total counter'/, 'TYPE 行';
+    like $text, /'http_requests_total 1'/, '无标签样本';
+    like $text, /'http_requests_total{method="GET",status="200"} 2'/, '带标签样本';
+};
+
+subtest '仪表 set / inc / dec' => {
+    my $m = MetricsRegistry.new;
+    $m.gauge('queue_depth', help => 'Queue depth');
+    $m.set('queue_depth', 5);
+    $m.inc('queue_depth', by => 2);
+    $m.dec('queue_depth');
+    like $m.render, /'queue_depth 6'/, 'set 后加减';
+};
+
+subtest '直方图桶与累计' => {
+    my $m = MetricsRegistry.new;
+    $m.histogram('latency_seconds', buckets => <0.1 1>);
+    $m.observe('latency_seconds', 0.05);
+    $m.observe('latency_seconds', 0.5);
+    $m.observe('latency_seconds', 2);
+
+    my $text = $m.render;
+    like $text, /'latency_seconds_bucket{le="0.1"} 1'/, '第一个桶';
+    like $text, /'latency_seconds_bucket{le="1"} 2'/, '第二个桶累计';
+    like $text, /'latency_seconds_bucket{le="+Inf"} 3'/, 'Inf 桶';
+    like $text, /'latency_seconds_sum 2.55'/, '总和';
+    like $text, /'latency_seconds_count 3'/, '次数';
+};
+
+subtest '标签值转义' => {
+    my $m = MetricsRegistry.new;
+    $m.counter('escape_total');
+    $m.inc('escape_total', path => 'a"b\\c');
+    like $m.render, /'escape_total{path="a\"b\\\\c"} 1'/, '引号与反斜杠转义';
+};
+
+subtest '中间件与 /metrics 端点' => {
+    my $registry = MetricsRegistry.new;
+    my $app = App.new;
+    $app.add('GET', '/', -> $ctx { $ctx.text('ok') });
+    $app.add('GET', '/boom', -> $ctx { die 'boom' });
+    $app.add('GET', '/metrics', metrics-endpoint($registry));
+    $app.intercept('Monitoring', metrics($registry));
+    $app.compile;
+
+    my sub do-req(Str $method, Str $target) {
+        $app.handle(Cro::HTTP::Request.new(
+            method => $method, target => $target, http-version => '1.1'
+        ))
+    }
+
+    is do-req('GET', '/').status, 200, '正常请求';
+    is do-req('GET', '/boom').status, 500, '异常请求仍转 500';
+    is do-req('GET', '/nope').status, 404, '404 请求';
+
+    my $text = $registry.render;
+    like $text, /'firefly_requests_total{method="GET",status="200"} 1'/, '2xx 计数';
+    like $text, /'firefly_requests_total{method="GET",status="500"} 1'/, '5xx 计数';
+    like $text, /'firefly_requests_total{method="GET",status="404"} 1'/, '4xx 计数';
+    like $text, /'firefly_request_duration_seconds_count{method="GET",status="200"} 1'/, '耗时次数';
+    like $text, /'firefly_inflight_requests 0'/, '在途数回落';
+
+    my $res = do-req('GET', '/metrics');
+    is $res.status, 200, '端点状态';
+    like $res.content-type.Str, /'text/plain'/, '端点 content-type';
+    like $res.body.result, /'firefly_requests_total'/, '端点输出指标';
+};
+
+done-testing;

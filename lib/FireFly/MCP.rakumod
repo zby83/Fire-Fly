@@ -13,6 +13,10 @@ class MCP is export {
 
     has @!tools;
     has %!tool-handlers;
+    has @!resources;
+    has %!resource-handlers;
+    has @!prompts;
+    has %!prompt-handlers;
 
     my @SUPPORTED = <2025-06-18 2025-03-26 2024-11-05>;
 
@@ -26,6 +30,26 @@ class MCP is export {
         );
     }
 
+    # 注册静态资源；handler 接收 uri，返回文本（或可 JSON 化的数据）
+    method resource(Str:D $uri, Str:D $name, &handler, Str :$description = '', Str :$mime-type = 'text/plain' --> Nil) {
+        die "duplicate MCP resource '$uri'" if %!resource-handlers{$uri}:exists;
+        %!resource-handlers{$uri} = &handler;
+        my %r = uri => $uri, name => $name;
+        %r<description> = $description if $description.defined && $description.chars;
+        %r<mimeType> = $mime-type if $mime-type.defined && $mime-type.chars;
+        @!resources.push(%r);
+    }
+
+    # 注册提示词模板；handler 接收参数 Hash，返回字符串或 messages 数组
+    method prompt(Str:D $name, &handler, Str :$description = '', :@arguments = [] --> Nil) {
+        die "duplicate MCP prompt '$name'" if %!prompt-handlers{$name}:exists;
+        %!prompt-handlers{$name} = &handler;
+        my %p = name => $name;
+        %p<description> = $description if $description.defined && $description.chars;
+        %p<arguments> = @arguments.List if @arguments.elems;
+        @!prompts.push(%p);
+    }
+
     method install(JSONRPC $rpc --> Nil) {
         my $self = self;
         $rpc.register('initialize', -> $params, $ctx { $self!initialize($params) });
@@ -33,6 +57,10 @@ class MCP is export {
         $rpc.register('ping', -> $params, $ctx { %() });
         $rpc.register('tools/list', -> $params, $ctx { %( tools => @!tools.Array ) });
         $rpc.register('tools/call', -> $params, $ctx { $self!tools-call($params) });
+        $rpc.register('resources/list', -> $params, $ctx { %( resources => @!resources.Array ) });
+        $rpc.register('resources/read', -> $params, $ctx { $self!resources-read($params) });
+        $rpc.register('prompts/list', -> $params, $ctx { %( prompts => @!prompts.Array ) });
+        $rpc.register('prompts/get', -> $params, $ctx { $self!prompts-get($params) });
     }
 
     method !initialize($params) {
@@ -40,9 +68,12 @@ class MCP is export {
         my $version = ($requested ~~ Str) && @SUPPORTED.grep(* eq $requested)
             ?? $requested
             !! @SUPPORTED[0];
+        my %caps = tools => %();
+        %caps<resources> = %() if @!resources.elems;
+        %caps<prompts> = %() if @!prompts.elems;
         %(
             protocolVersion => $version,
-            capabilities    => %( tools => %() ),
+            capabilities    => %caps,
             serverInfo      => %( name => $!name, version => $!version ),
         )
     }
@@ -78,6 +109,61 @@ class MCP is export {
             content => [ %(type => 'text', text => $text), ],
             isError => $is-error,
         )
+    }
+
+    method !resources-read($params) {
+        my %p = ($params ~~ Hash) ?? $params !! %();
+        my $uri = (%p<uri> ~~ Str) ?? %p<uri> !! '';
+        die JSONRPCError.new(:code(-32602), :message('Invalid params'),
+                             :data('resource uri is required'))
+            unless $uri.chars;
+
+        my $handler = %!resource-handlers{$uri};
+        die JSONRPCError.new(:code(-32602), :message('Invalid params'),
+                             :data("unknown resource '$uri'"))
+            unless $handler.defined;
+
+        my $data = $handler($uri);
+        my $text = ($data ~~ Str) ?? $data !! to-json($data, :!pretty);
+
+        my %meta = @!resources.first({ $_<uri> eq $uri }) // %();
+        my %item = uri => $uri, text => $text;
+        %item<mimeType> = %meta<mimeType> if %meta<mimeType>:exists;
+
+        # 尾逗号用于让数组保留单个 Hash 元素
+        %( contents => [ %item, ] )
+    }
+
+    method !prompts-get($params) {
+        my %p = ($params ~~ Hash) ?? $params !! %();
+        my $name = (%p<name> ~~ Str) ?? %p<name> !! '';
+        die JSONRPCError.new(:code(-32602), :message('Invalid params'),
+                             :data('prompt name is required'))
+            unless $name.chars;
+
+        my $handler = %!prompt-handlers{$name};
+        die JSONRPCError.new(:code(-32602), :message('Invalid params'),
+                             :data("unknown prompt '$name'"))
+            unless $handler.defined;
+
+        my $args = (%p<arguments> ~~ Hash) ?? %p<arguments> !! %();
+        my $rendered = $handler($args);
+
+        my @messages;
+        if $rendered ~~ Str {
+            @messages.push: %( role => 'user', content => %( type => 'text', text => $rendered ) );
+        }
+        elsif $rendered ~~ Positional {
+            @messages = $rendered.List;
+        }
+        else {
+            @messages.push: $rendered;
+        }
+
+        my %meta = @!prompts.first({ $_<name> eq $name }) // %();
+        my %out = messages => @messages;
+        %out<description> = %meta<description> if %meta<description>:exists;
+        %out
     }
 }
 

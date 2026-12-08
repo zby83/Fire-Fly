@@ -16,6 +16,9 @@
     "FireFly::MCP": "lib/FireFly/MCP.rakumod",
     "FireFly::SSE": "lib/FireFly/SSE.rakumod",
     "FireFly::SSE::Broker": "lib/FireFly/SSE/Broker.rakumod",
+    "FireFly::WebSocket": "lib/FireFly/WebSocket.rakumod",
+    "FireFly::Metrics": "lib/FireFly/Metrics.rakumod",
+    "FireFly::Middleware::Metrics": "lib/FireFly/Middleware/Metrics.rakumod",
     "FireFly::Middleware::AccessLog": "lib/FireFly/Middleware/AccessLog.rakumod"
   },
   "bin": [
@@ -23,7 +26,10 @@
   ],
   "depends": [
     "JSON::Fast",
-    "Cro::HTTP"
+    "Cro::HTTP",
+    "Cro::WebSocket",
+    "Base64",
+    "Digest::SHA1::Native"
   ],
   "test-depends": [
     "Test"

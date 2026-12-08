@@ -5,6 +5,13 @@ use Cro::HTTP::Response;
 use Cro::Transform;
 use FireFly::Context;
 
+# 是否为 WebSocket 等协议升级请求；这类请求的 body-byte-stream 是原始 TCP 流，
+# 不能按普通请求体读取，否则会一直等待客户端数据。
+sub is-upgrade-request(Cro::HTTP::Request $req --> Bool) is export {
+    return False unless $req.has-header('upgrade');
+    so (($req.header('connection') // '').lc ~~ /'upgrade'/);
+}
+
 # Cro::HTTP::Request -> 框架 Context
 sub request-to-context(Cro::HTTP::Request $req, :$body --> Context) is export {
     my Str $target = $req.target;
@@ -32,7 +39,8 @@ sub context-to-response(Context $ctx, Bool :$strip-body = False --> Cro::HTTP::R
     my $status = $ctx.status;
     my $bodyless = $status == 204 || $status == 304;
 
-    if !$bodyless && $ct.defined && $ct ne '' {
+    # 101 Switching Protocols 不带 body，也不应附加 content-type
+    if !$bodyless && $status != 101 && $ct.defined && $ct ne '' {
         $res.append-header('content-type', $ct);
     }
     for %h.keys.sort -> $k {
@@ -40,7 +48,15 @@ sub context-to-response(Context $ctx, Bool :$strip-body = False --> Cro::HTTP::R
     }
 
     if !$strip-body && !$bodyless && $ctx.body.defined {
-        $res.set-body($ctx.body);
+        given $ctx.body {
+            # Supply 视为原始字节流（WebSocket 升级后的双向流）
+            when Supply {
+                $res.set-body-byte-stream: $_.map(-> $d { $d ~~ Blob ?? $d !! $d.encode('utf-8') });
+            }
+            default {
+                $res.set-body($ctx.body);
+            }
+        }
     }
 
     $res
@@ -64,6 +80,10 @@ class CroApplication does Cro::Transform is export {
 
                 if $too-large {
                     emit self!error-response($request, 413, 'Payload Too Large');
+                }
+                elsif is-upgrade-request($request) {
+                    # 升级请求没有 HTTP body；原样交给应用完成握手
+                    emit $!app.handle($request, :body(Buf.new));
                 }
                 elsif !$request.has-body {
                     emit $!app.handle($request, :body(Buf.new));

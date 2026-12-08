@@ -15,6 +15,11 @@ $mcp.tool('add', 'Add two integers',
     { type => 'object', properties => %(a => %(type => 'integer'), b => %(type => 'integer')) },
     -> %args { %args<a> + %args<b> });
 $mcp.tool('boom', 'Always fails', { type => 'object' }, -> %args { die 'tool exploded' });
+$mcp.resource('file:///readme', 'README', -> $uri { '# FireFly' },
+    description => '项目说明', mime-type => 'text/markdown');
+$mcp.prompt('summarize', -> %args { "Summarize: {%args<text>}" },
+    description => '摘要提示',
+    arguments => [ %(name => 'text', description => 'Text', required => True), ]);
 $mcp.install($rpc);
 
 sub call(Str $json --> Any) { $rpc.handle-payload($json) }
@@ -23,6 +28,8 @@ subtest 'initialize' => {
     my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}|);
     is $r<result><protocolVersion>, '2025-06-18', '协商版本';
     ok $r<result><capabilities><tools>:exists, '声明 tools 能力';
+    ok $r<result><capabilities><resources>:exists, '声明 resources 能力';
+    ok $r<result><capabilities><prompts>:exists, '声明 prompts 能力';
     is $r<result><serverInfo><name>, 'test-mcp', 'serverInfo.name';
     is $r<result><serverInfo><version>, '1.2.3', 'serverInfo.version';
 };
@@ -65,6 +72,37 @@ subtest 'tools/call 执行错误' => {
 subtest 'tools/call 未知工具' => {
     my $r = call(q|{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nope","arguments":{}}}|);
     is $r<error><code>, -32602, '协议层错误';
+};
+
+subtest 'resources/list' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":7,"method":"resources/list"}|);
+    is $r<result><resources>.elems, 1, '一个资源';
+    is $r<result><resources>[0]<uri>, 'file:///readme', 'uri';
+    is $r<result><resources>[0]<mimeType>, 'text/markdown', 'mimeType';
+};
+
+subtest 'resources/read' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"file:///readme"}}|);
+    is $r<result><contents>[0]<text>, '# FireFly', '资源内容';
+    is $r<result><contents>[0]<mimeType>, 'text/markdown', '内容 mimeType';
+};
+
+subtest 'resources/read 未知资源' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"file:///nope"}}|);
+    is $r<error><code>, -32602, '协议层错误';
+};
+
+subtest 'prompts/list' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":10,"method":"prompts/list"}|);
+    is $r<result><prompts>.elems, 1, '一个提示词';
+    is $r<result><prompts>[0]<name>, 'summarize', '名称';
+    is $r<result><prompts>[0]<arguments>[0]<name>, 'text', '参数描述';
+};
+
+subtest 'prompts/get' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":11,"method":"prompts/get","params":{"name":"summarize","arguments":{"text":"hello"}}}|);
+    is $r<result><messages>[0]<role>, 'user', '角色';
+    is $r<result><messages>[0]<content><text>, 'Summarize: hello', '渲染结果';
 };
 
 # ---- Streamable HTTP 传输层 ----

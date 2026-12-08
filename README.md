@@ -1,6 +1,6 @@
 # FireFly
 
-基于 Cro::HTTP 的小型 FireFly 框架：段匹配路由 + 洋葱中间件 + JSON-RPC 2.0 / MCP / SSE。
+基于 Cro::HTTP 的小型 FireFly 框架：段匹配路由 + 洋葱中间件 + JSON-RPC 2.0 / MCP / SSE / WebSocket。
 
 ## 快速开始
 
@@ -51,7 +51,7 @@ $server.start;
 react { whenever signal(SIGINT) { $server.stop; done } }
 ```
 
-要求：Rakudo（MoarVM）+ Cro::HTTP + JSON::Fast。
+要求：Rakudo（MoarVM）+ Cro::HTTP + Cro::WebSocket + JSON::Fast。
 
 ## 核心 API
 
@@ -112,11 +112,21 @@ my $mcp = MCP.new(name => 'my-mcp', version => '0.1.0');
 $mcp.tool('add', 'Add two integers',
     %( type => 'object', properties => %( a => %(type => 'integer'), b => %(type => 'integer') ) ),
     -> %args { %args<a> + %args<b> });
+
+$mcp.resource('file:///readme', 'README', -> $uri { '# FireFly' },
+    description => '项目说明', mime-type => 'text/markdown');
+
+$mcp.prompt('summarize', -> %args { "请总结：{%args<text>}" },
+    description => '摘要提示',
+    arguments => [ %(name => 'text', description => '待总结文本', required => True), ]);
+
 $mcp.install($rpc);
 ```
 
-内置 `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`；
+内置 `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call` /
+`resources/list` / `resources/read` / `prompts/list` / `prompts/get`；
 协议版本协商（2025-06-18 / 2025-03-26 / 2024-11-05），工具执行异常以 `isError: true` 返回。
+注册了资源或提示词时，`initialize` 会相应声明 `resources` / `prompts` 能力。
 
 Streamable HTTP 传输：
 
@@ -173,6 +183,46 @@ $app.add('POST', '/news', -> $ctx {
 - `history => 0` 关闭历史保留（纯广播）；订阅者断开后自动从主题中移除。
 
 
+### WebSocket（FireFly::WebSocket）
+
+在路由处理器中调用 `web-socket` 即可完成升级（握手校验、101 响应与双向帧管线全部由框架处理）：
+
+```raku
+use FireFly::WebSocket;
+
+$app.add('GET', '/ws', -> $ctx {
+    web-socket($ctx, -> $session {
+        $session.messages.tap: -> $m {
+            $session.send($m ~~ Str ?? "echo: $m" !! $m);
+        };
+    }, heartbeat => 15);
+});
+```
+
+- 握手校验：仅接受 `GET` + HTTP/1.1 + `Connection: Upgrade` + 合法 `Sec-WebSocket-Key`；版本非 13 返回 426 并带 `Sec-WebSocket-Version: 13`，其余非法请求返回 400。
+- `$session.messages`：解码后的入站 Supply，文本为 `Str`，二进制为 `Blob`。
+- `$session.send(Str)` / `$session.send(Blob)` / `$session.ping` / `$session.close(:$reason)`：出站与关闭；`closed-promise` 在会话结束时 kept。
+- `heartbeat => 秒数`：服务端定时发送 Ping（客户端自动回 Pong），默认 0 关闭。
+- `send-buffer => N`：出站 Channel 容量，默认 32；写满时 `send` 阻塞，形成背压。
+- 适配层会识别升级请求并跳过请求体缓冲，`body-byte-stream` 直接交给帧管线。
+
+### 指标（FireFly::Metrics）
+
+内置轻量指标注册表（计数器 / 仪表 / 直方图），可按 Prometheus 文本格式暴露：
+
+```raku
+use FireFly::Metrics;
+use FireFly::Middleware::Metrics;
+
+my $registry = MetricsRegistry.new;
+$app.intercept('Monitoring', metrics($registry));
+$app.add('GET', '/metrics', metrics-endpoint($registry));
+```
+
+- `metrics($registry)` 记录 `firefly_requests_total{method,status}`、`firefly_request_duration_seconds`（直方图）与 `firefly_inflight_requests`（仪表）；`prefix` 可自定义。
+- `metrics-endpoint($registry)` 返回 `text/plain; version=0.0.4` 的 Prometheus 文本。
+- 手动埋点：`$registry.counter('jobs_total')` / `inc` / `gauge` / `set` / `histogram` / `observe`，均支持 `:标签` 命名参数。
+
 ### 访问日志（FireFly::Middleware::AccessLog）
 
 ```raku
@@ -214,6 +264,8 @@ raku -Ilib t\04-jsonrpc.rakutest
 raku -Ilib t\05-sse.rakutest
 raku -Ilib t\06-mcp.rakutest
 raku -Ilib t\07-accesslog.rakutest
+raku -Ilib t\08-metrics.rakutest
+raku -Ilib t\09-websocket.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：
@@ -228,5 +280,5 @@ CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：ubuntu-lates
 
 - 无原生 gRPC / GraphQL / Protobuf 支持。
 - 路由器仅段匹配 + 约束白名单，不支持运行时正则。
-- WebSocket 暂缓（依赖 Cro::WebSocket，当前环境未安装）；需要时用 SSE + HTTP 长轮询替代。
+- WebSocket 为单条连接内的帧级收发，不含房间/广播模型；需要广播请自行维护会话集合并调用 `send`。
 - 单进程内未做多核调度，吞吐受 MoarVM/Cro 单实例限制。

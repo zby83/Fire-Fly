@@ -1,0 +1,111 @@
+use Test;
+use lib 'lib';
+
+use Base64;
+use Cro::HTTP::Client;
+use Cro::HTTP::Header;
+use Cro::HTTP::Server;
+use Cro::WebSocket::Client;
+use FireFly::App;
+use FireFly::WebSocket;
+use FireFly::Status;
+
+my $port = 18000 + (^1000).pick;
+my $connected = Promise.new;
+my $closed-seen = Promise.new;
+
+my $app = App.new;
+$app.add('GET', '/ws', -> $ctx {
+    web-socket($ctx, -> $session {
+        $connected.keep: True;
+        $session.messages.tap: -> $m {
+            $session.send($m ~~ Str ?? "echo: $m" !! $m);
+        };
+        start {
+            await $session.closed-promise;
+            $closed-seen.keep: True;
+        }
+    }, heartbeat => 0.3);
+});
+
+my $server = Cro::HTTP::Server.new(
+    host        => '127.0.0.1',
+    :$port,
+    application => $app.as-transform,
+);
+$server.start;
+
+my $url = "http://127.0.0.1:$port/ws";
+my $key = encode-base64(Buf.new(0 xx 16), :str);
+
+# Cro 的客户端助手对 4xx 会抛异常，这里把响应取回来用于断言
+sub http-get(Str $url, :$headers --> Any) {
+    my $res;
+    my %opts;
+    %opts<headers> = $headers if $headers.defined;
+    try {
+        $res = await Cro::HTTP::Client.get($url, |%opts);
+        CATCH {
+            default { $res = .response if .?response }
+        }
+    }
+    $res
+}
+
+subtest '普通 GET 未升级 → 400' => {
+    my $res = http-get($url);
+    is $res.status, 400, '400 Bad Request';
+};
+
+subtest '错误版本 → 426 并给出支持版本' => {
+    my $res = http-get($url, headers => [
+        Cro::HTTP::Header.new(name => 'Upgrade', value => 'websocket'),
+        Cro::HTTP::Header.new(name => 'Connection', value => 'Upgrade'),
+        Cro::HTTP::Header.new(name => 'Sec-WebSocket-Version', value => '12'),
+        Cro::HTTP::Header.new(name => 'Sec-WebSocket-Key', value => $key),
+    ]);
+    is $res.status, 426, '426 Upgrade Required';
+    is $res.header('sec-websocket-version'), '13', '提示支持的版本';
+};
+
+my $conn = await Cro::WebSocket::Client.new(uri => "ws://127.0.0.1:$port/ws").connect;
+ok $conn.defined, '握手成功';
+
+my $inbox = Channel.new;
+$conn.messages.tap: -> $m {
+    my $blob = await $m.body-blob;
+    $inbox.send: $m.is-text ?? $blob.decode('utf-8') !! $blob;
+};
+
+subtest '文本消息回显' => {
+    $conn.send('hello');
+    is $inbox.receive, 'echo: hello', '收到回显';
+    await Promise.anyof($connected, Promise.in(2));
+    ok $connected.status ~~ Kept, '服务端建立会话';
+};
+
+subtest '二进制消息回显' => {
+    my $data = Blob.new(1, 2, 3, 255);
+    $conn.send($data);
+    is-deeply $inbox.receive.list, (1, 2, 3, 255), '二进制原样返回';
+};
+
+subtest 'Ping / Pong' => {
+    my $pong = await $conn.ping('hb', timeout => 2);
+    ok $pong.defined, '收到 Pong';
+};
+
+subtest '服务端心跳不打断长连接' => {
+    sleep 0.5;
+    $conn.send('still-alive');
+    is $inbox.receive, 'echo: still-alive', '心跳间隔后连接仍可用';
+};
+
+subtest '客户端关闭后服务端会话结束' => {
+    await $conn.close;
+    await Promise.anyof($closed-seen, Promise.in(2));
+    ok $closed-seen.status ~~ Kept, '会话关闭钩子触发';
+};
+
+$server.stop;
+done-testing;
