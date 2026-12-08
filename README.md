@@ -866,6 +866,24 @@ Cro::HTTP::Router 对照实现见 [bench/cro-baseline.raku](bench/cro-baseline.r
 
 `request-timeout` 默认关闭，以上数据未开启；开启（30 秒）后每请求增加一个工作线程与定时器，本机 `GET /` 实测约 15% 吞吐损失，需要防慢处理器拖垮服务时再打开。
 
+### WSL2 三协议统一复测（2026-12-09）
+
+同一台 WSL2 Linux / Rakudo MoarVM 上：HTTP 用 `bench/server.raku` + oha（8s、c=20），WebSocket / gRPC-Web 用自带 bench（8s、4 客户端串行往返、64B）。两组负载模型不同，吞吐不可直接横向比较，仅作同环境对照：
+
+| 协议 / 场景 | 吞吐 | 平均 | p99 | 错误 |
+| --- | --- | --- | --- | --- |
+| HTTP `GET /`（oha c=20） | 2994 req/s | 6.65ms | 73.84ms | 0 |
+| HTTP `GET /json` | 3083 req/s | 6.44ms | 86.01ms | 0 |
+| HTTP `GET /users/42` | 3091 req/s | 6.46ms | 89.23ms | 0 |
+| HTTP 对照 Cro Router `GET /` | 2280 req/s | 8.77ms | 72.39ms | 0 |
+| WebSocket 回显（4 客户端） | 1331.8 msg/s | 2.78ms | 38.27ms | 0 |
+| gRPC-Web 一元（binary） | 201.7 req/s | 16.30ms | 114.30ms | 0 |
+| gRPC-Web 服务端流（binary） | 20.0 stream/s（200 msg/s） | 33.75ms | 168.68ms | 0 |
+| gRPC-Web 一元（gzip） | 178.5 req/s | 17.28ms | 89.44ms | 0 |
+| gRPC-Web 服务端流（gzip） | 17.6 stream/s（176 msg/s） | 50.73ms | 295.53ms | 0 |
+
+说明：HTTP 用外部压测多并发，测的是服务端吞吐；WS/gRPC-Web 用 4 客户端串行往返，测的是端到端时延（吞吐 ≈ 客户端数 / 平均延迟），因此数字偏低源于负载模型，不代表服务端上限。同一环境下 FireFly 的 HTTP 吞吐约为 Cro Router 的 1.3 倍。
+
 ## gRPC-Web 基准
 
 [bench/grpc-web.raku](bench/grpc-web.raku) 在同一个进程里起一个 gRPC-Web 服务，并发多客户端跑一元回显与服务端流，输出吞吐与延迟分位，结束时打印服务端 gRPC 指标：
