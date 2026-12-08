@@ -1,0 +1,87 @@
+use Test;
+use lib 'lib';
+
+use FireFly::CLI::Generate;
+
+# 验证 firefly new 生成的项目骨架：文件齐全、占位符替换、
+# 名称校验、非空目录保护、--force 覆盖，以及生成物可编译并通过自带测试。
+
+my $repo-lib = $?FILE.IO.parent.parent.add('lib').absolute;
+my IO::Path $tmp = $*TMPDIR.add("firefly-gen-{$*PID}-{(^1_000_000).pick}");
+mkdir $tmp;
+
+sub remove-tree(IO::Path $p) {
+    if $p.d {
+        remove-tree($_) for $p.dir;
+        $p.rmdir;
+    }
+    elsif $p.e {
+        $p.unlink;
+    }
+}
+
+END { remove-tree($tmp) if $tmp.e }
+
+subtest '生成标准项目' => {
+    my $dir = generate-app('DemoApp', into => $tmp);
+
+    is $dir.basename, 'DemoApp', '目录名使用模块名';
+    for <META6.json lib/DemoApp.rakumod bin/demoapp public/index.html
+         t/01-basic.rakutest deploy/demoapp.service deploy/nginx.conf
+         README.md .gitignore> -> $rel {
+        ok $dir.add($rel).f, "生成 $rel";
+    }
+
+    my $module = $dir.add('lib/DemoApp.rakumod').slurp;
+    like $module, /'unit module DemoApp;'/, '模块名已替换';
+    unlike $module, /'__APP__'/, '应用占位符全部替换';
+
+    like $dir.add('bin/demoapp').slurp, /"run-app('DemoApp'"/, '启动脚本引用应用模块';
+    like $dir.add('deploy/demoapp.service').slurp, /'bin/demoapp'/, 'systemd 单元引用启动脚本';
+    like $dir.add('deploy/nginx.conf').slurp, /'upstream demoapp'/, 'nginx 上游使用脚本名';
+    like $dir.add('META6.json').slurp, /'"name": "DemoApp"'/, 'META6 声明应用模块';
+};
+
+subtest '名称校验' => {
+    throws-like { generate-app('Bad-Name', into => $tmp) }, Exception,
+        '非法模块名被拒绝';
+    throws-like { generate-app('1App', into => $tmp) }, Exception,
+        '数字开头被拒绝';
+};
+
+subtest '非空目录保护与 --force' => {
+    my $dir = $tmp.add('DupApp');
+    mkdir $dir;
+    $dir.add('keep.txt').spurt('keep');
+
+    throws-like { generate-app('DupApp', into => $tmp) }, Exception,
+        '非空目录默认拒绝';
+    nok $dir.add('lib/DupApp.rakumod').e, '失败时不写入文件';
+
+    my $out = generate-app('DupApp', into => $tmp, force => True);
+    ok $out.add('lib/DupApp.rakumod').f, '--force 覆盖生成文件';
+    is $out.add('keep.txt').slurp, 'keep', '保留非模板文件';
+};
+
+subtest '生成项目可编译并通过自带测试' => {
+    my $dir = generate-app('CompileApp', into => $tmp);
+    my $app-lib = $dir.add('lib').absolute;
+
+    my $mod = run $*EXECUTABLE, "-I{$repo-lib}", "-I{$app-lib}", '-c',
+        $dir.add('lib/CompileApp.rakumod').absolute, :out, :err;
+    is $mod.exitcode, 0, '应用模块编译通过';
+    diag $mod.err.slurp if $mod.exitcode != 0;
+
+    my $script = run $*EXECUTABLE, "-I{$repo-lib}", '-c',
+        $dir.add('bin/compileapp').absolute, :out, :err;
+    is $script.exitcode, 0, '启动脚本编译通过';
+    diag $script.err.slurp if $script.exitcode != 0;
+
+    my $test = run $*EXECUTABLE, "-I{$repo-lib}",
+        $dir.add('t/01-basic.rakutest').absolute, :out, :err;
+    is $test.exitcode, 0, '生成的测试通过';
+    diag $test.out.slurp if $test.exitcode != 0;
+    diag $test.err.slurp if $test.exitcode != 0;
+};
+
+done-testing;

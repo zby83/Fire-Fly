@@ -1,6 +1,6 @@
 # FireFly Roadmap
 
-基线：v0.10.0。目标：在 v1.0 API 冻结前补齐协议一致性、安全边界与生产化验证。
+基线：v0.11.0。目标：在 v1.0 API 冻结前补齐协议一致性、安全边界、项目脚手架与生产化验证。
 范围依据：[开发文档](../Raku-WebFramework-可行性分析.md) 的 M0～M5 与风险登记册。
 
 ## 一、对照开发文档的完成情况
@@ -11,9 +11,9 @@
 | M2 适配 + HTTP 完整度 | 已完成 | transform、body 上限与读超时、整体超时、静态文件与 Range、CORS、gzip、SSE、优雅停机、keep-alive、TLS | 0.2.0～0.6.0 |
 | M3 WebSocket | 已完成 | 握手校验、会话、心跳、背压；示例广播与浏览器演示页 | 0.2.0 / 0.7.0 |
 | M4 JSON-RPC + MCP | 已完成 | 批量 / 通知 / 错误码、MCP 工具资源提示词、Streamable HTTP、WebSocket 传输、WS Origin 校验与安全边界、JSON-RPC / MCP HTTP 协议一致性 | 0.2.0～0.10.0 |
-| M5 工程化 | 部分完成 | 示例应用、CI 双平台、bench 脚本、README | 0.3.0～0.10.0 |
+| M5 工程化 | 部分完成 | 示例应用、CI 双平台、bench 脚本、README、`firefly new` 项目生成器与部署模板 | 0.3.0～0.11.0 |
 
-协议一致性测试已在 0.10.0 完成（`t/21`、`t/22`）；Origin 校验与 WebSocket 安全边界在 0.9.0 完成。
+协议一致性测试已在 0.10.0 完成（`t/21`、`t/22`）；Origin 校验与 WebSocket 安全边界在 0.9.0 完成；项目生成器与部署模板在 0.11.0 完成（`firefly new`、`t/23`）。
 
 ## 二、下一步优先级
 
@@ -58,8 +58,8 @@
 | --- | --- | --- |
 | v0.9.0 | WebSocket Origin 校验 + 安全边界 | `t/20-ws-security`；`origin-whitelist`、`max-message-size`、1002/1009 关闭、MCP `max-sessions`；README / 开发文档同步 |
 | v0.10.0 | 已完成：协议一致性 | `t/21` JSON-RPC 官方向量、`t/22` MCP Streamable HTTP 规范清单；HTTP 增加 Origin 校验、版本头、SSE 事件 id/续传、`allow-delete` / 405、严格 Content-Type |
-| v0.11.0 | 生产化 | 指标补齐、长稳脚本、部署样例、基准结论表 |
-| v0.12.0 | 发布准备 | `CHANGELOG.md`、`zef install` 验证、API 冻结评审清单 |
+| v0.11.0 | 已完成：项目脚手架与部署模板 | `firefly new` 生成标准项目（应用模块、启动脚本、静态页、自有测试、README、.gitignore、systemd / nginx 样例）；`t/23-generate` 覆盖生成、校验、`--force` 与生成物编译 |
+| v0.12.0 | 生产化与发布准备 | 指标补齐、长稳脚本、基准结论表；`CHANGELOG.md`、`zef install` 验证、API 冻结评审清单 |
 | v1.0.0 | API 冻结 | SemVer 1.0 兼容承诺，冻结清单全部通过 |
 | v1.1.0 | 可选协议 | gRPC-Web / GraphQL 适配（按实际需求触发） |
 

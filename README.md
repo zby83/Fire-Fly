@@ -53,6 +53,24 @@ $server.start;
 react { whenever signal(SIGINT) { $server.stop; done } }
 ```
 
+### 生成新项目
+
+类似 `mojo generate app` / `dancer2 --gen app`，一条命令生成标准骨架：
+
+```powershell
+raku -Ilib bin\firefly new MyApp
+cd MyApp
+raku -Ilib bin\myapp --port=3000
+```
+
+生成内容：应用模块 `lib\MyApp.rakumod`、启动脚本 `bin\myapp`、静态首页、健康检查、动态路由、自带测试、README、`.gitignore`，以及 `deploy\` 下的 systemd 单元与 nginx 反向代理样例。目标目录已存在且非空时需加 `--force` 覆盖生成文件（非模板文件保留）。
+
+生成项目依赖已安装的 FireFly；在本仓库内试用时可把仓库 `lib` 一并加入搜索路径：
+
+```powershell
+raku -I<fire-fly 仓库>\lib -Ilib bin\myapp --port=3000
+```
+
 要求：Rakudo（MoarVM）+ Cro::HTTP + Cro::WebSocket + JSON::Fast + Compress::Zlib::Raw。
 
 ## 示例
@@ -429,10 +447,15 @@ my $server = Cro::HTTP::Server.new(
 ### CLI（bin/firefly）
 
 ```powershell
+# 生成项目骨架
+raku -Ilib bin\firefly new MyApp
+
+# 启动应用
 raku -Ilib -I. bin\firefly --host=127.0.0.1 --port=3000 MyApp
 ```
 
-- 选项必须写在模块名之前（Raku `MAIN` 的解析规则）。
+- `new <Name>`：生成标准项目模板，输出目录名为模块名；`--force` 允许覆盖非空目录中的模板文件。
+- 启动选项必须写在模块名之前（Raku `MAIN` 的解析规则）。
 - 模块需导出 `sub app`，返回 `FireFly::App`（或任意 Cro application）。
 - 默认启用访问日志，`--/log` 关闭。
 - `--drain-timeout`：收到 SIGINT/SIGTERM 后等待在途请求排空的上限（秒），默认 10。
@@ -497,6 +520,7 @@ raku -Ilib t\19-rpc-ws.rakutest
 raku -Ilib t\20-ws-security.rakutest
 raku -Ilib t\21-jsonrpc-conformance.rakutest
 raku -Ilib t\22-mcp-http-conformance.rakutest
+raku -Ilib t\23-generate.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：
