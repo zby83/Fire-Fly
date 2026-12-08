@@ -345,6 +345,28 @@ $app.add('GET', '/me', -> $ctx {
 - `SessionStore`：`create` / `has` / `get`（读取即续期）/ `drop` / `elems`；超过 `max-sessions` 时淘汰最早过期的会话。
 - 会话只存在当前进程内，多进程或重启后需要替换为共享存储（如 Redis）。
 
+### Keep-Alive（FireFly::KeepAlive）
+
+Cro 本身不提供连接空闲超时配置，FireFly 通过 HTTP 层的请求/响应转换补齐：
+
+```raku
+use FireFly::KeepAlive;
+
+my $ka = KeepAlive.new(timeout => 75);      # 空闲秒数，0 表示禁用 keep-alive
+
+my $server = Cro::HTTP::Server.new(
+    :$host, :$port,
+    application => $app.as-transform,
+    before      => $ka.request-transform,
+    after       => $ka.response-transform,
+);
+```
+
+- `timeout > 0`：每个响应发出后按连接开始空闲计时；同一连接上的新请求会重置计时，超过 `timeout` 秒没有新请求就关闭该连接。
+- `timeout == 0`：禁用 keep-alive，每个响应附加 `Connection: close` 后立即关闭连接。
+- 以下响应不参与计时，长连接不受影响：HTTP/1.0、请求或响应带 `Upgrade`、状态码 `101`、显式 `Connection: close`、`Content-Type` 为 `text/event-stream` 的 SSE 流。
+- 计时基于连接空闲时间，而非 TCP 层 socket 选项；关闭时结束该连接的响应流，由 Cro 关闭底层套接字。
+
 ### CLI（bin/firefly）
 
 ```powershell
@@ -355,6 +377,7 @@ raku -Ilib -I. bin\firefly --host=127.0.0.1 --port=3000 MyApp
 - 模块需导出 `sub app`，返回 `FireFly::App`（或任意 Cro application）。
 - 默认启用访问日志，`--/log` 关闭。
 - `--drain-timeout`：收到 SIGINT/SIGTERM 后等待在途请求排空的上限（秒），默认 10。
+- `--keep-alive`：空闲连接保持秒数，默认 75；设为 0 表示每个响应后关闭连接（禁用 keep-alive）。
 - 在途请求计数依赖应用支持 `intercept`；传入纯 Cro application 时只停止接收新连接，无法统计排空进度。
 - `--tls-cert` / `--tls-key`：同时提供证书与私钥 PEM 即启用 HTTPS：
 
@@ -405,6 +428,7 @@ raku -Ilib t\11-cors.rakutest
 raku -Ilib t\12-compression.rakutest
 raku -Ilib t\13-context.rakutest
 raku -Ilib t\14-session.rakutest
+raku -Ilib t\15-keepalive.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：
@@ -421,4 +445,5 @@ CI 配置见 [.github/workflows/ci.yml](.github/workflows/ci.yml)：`ubuntu-late
 - 路由器仅段匹配 + 约束白名单，不支持运行时正则。
 - WebSocket 为单条连接内的帧级收发，不含房间/广播模型；需要广播请自行维护会话集合并调用 `send`。
 - 会话存储在进程内存中，多进程/重启不共享；需要分布式会话请替换存储实现。
+- Keep-Alive 为应用层空闲计时（按连接结束响应流），不修改 TCP socket 选项。
 - 单进程内未做多核调度，吞吐受 MoarVM/Cro 单实例限制。

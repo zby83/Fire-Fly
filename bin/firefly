@@ -1,6 +1,7 @@
 #!/usr/bin/env raku
 use v6.d;
 use Cro::HTTP::Server;
+use FireFly::KeepAlive;
 use FireFly::Middleware::AccessLog;
 
 # 启动一个导出 sub app 的 FireFly 应用模块：
@@ -12,6 +13,7 @@ sub MAIN(
     Int :$port = 3000,
     Bool :$log = True,          # 是否启用访问日志（应用需支持 intercept）
     Numeric :$drain-timeout = 10,   # 收到停止信号后等待在途请求排空的上限（秒）
+    Numeric :$keep-alive = 75,      # 空闲连接保持秒数，0 表示每个响应后关闭连接
     Str :$tls-cert,             # 证书 PEM 路径，与 --tls-key 同时提供即启用 HTTPS
     Str :$tls-key,              # 私钥 PEM 路径
 ) {
@@ -61,9 +63,14 @@ sub MAIN(
     %tls<certificate-file> = $tls-cert with $tls-cert;
     %tls<private-key-file> = $tls-key with $tls-key;
 
-    my $server = %tls
-        ?? Cro::HTTP::Server.new(:$host, :$port, :$application, :ssl(%tls))
-        !! Cro::HTTP::Server.new(:$host, :$port, :$application);
+    # 空闲连接超时（--keep-alive=0 关闭 keep-alive）
+    my $ka = KeepAlive.new(:timeout($keep-alive));
+    my %server-opts =
+        :$host, :$port, :$application,
+        :before($ka.request-transform), :after($ka.response-transform);
+    %server-opts<ssl> = %tls if %tls;
+
+    my $server = Cro::HTTP::Server.new(|%server-opts);
     $server.start;
     say "listening on {%tls ?? 'https' !! 'http'}://$host:$port";
 

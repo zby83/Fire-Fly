@@ -1,0 +1,121 @@
+use Test;
+use lib 'lib';
+use Cro::HTTP::Request;
+use Cro::HTTP::Response;
+use FireFly::KeepAlive;
+
+sub mk-request(%headers = {}, Str $version = '1.1', $conn = 'conn-1') {
+    my $req = Cro::HTTP::Request.new(
+        method => 'GET', target => '/ping', :http-version($version),
+    );
+    $req.append-header($_, %headers{$_}.Str) for %headers.keys;
+    $req.connection = $conn;
+    $req
+}
+
+sub mk-response($req, Int $status = 200, %headers = {}) {
+    my $res = Cro::HTTP::Response.new(:$status, request => $req);
+    $res.append-header($_, %headers{$_}.Str) for %headers.keys;
+    $res
+}
+
+# 把单个响应推过响应转换，等待上游 Supply 结束
+sub feed-response(KeepAlive $ka, $res --> List) {
+    my @out;
+    my $done = Promise.new;
+    $ka.response-transform.transformer(supply { emit $res }).tap(
+        -> $r { @out.push($r) },
+        done => { $done.keep },
+    );
+    await $done;
+    @out
+}
+
+# 保持上游 Supply 不结束，用于观察计时器触发的关闭
+sub live-response(KeepAlive $ka, $res --> Hash) {
+    my $supplier = Supplier.new;
+    my @out;
+    my $ended = Promise.new;
+    $ka.response-transform.transformer($supplier.Supply).tap(
+        -> $r { @out.push($r) },
+        done => { $ended.keep },
+    );
+    $supplier.emit($res);
+    %( :$supplier, :$ended, :@out )
+}
+
+subtest '普通响应登记空闲计时器' => {
+    my $ka = KeepAlive.new(timeout => 75);
+    my @out = feed-response($ka, mk-response(mk-request()));
+    is @out.elems, 1, '响应透传';
+    is $ka.pending, 1, '已登记计时器';
+    nok @out[0].has-header('connection'), '未添加 Connection';
+};
+
+subtest 'SSE 与升级响应不登记' => {
+    my $ka = KeepAlive.new(timeout => 75);
+    feed-response($ka, mk-response(mk-request(), 200, %('content-type' => 'text/event-stream')));
+    is $ka.pending, 0, 'SSE 不登记';
+
+    feed-response($ka, mk-response(mk-request(), 101, %('upgrade' => 'websocket')));
+    is $ka.pending, 0, '101 不登记';
+
+    feed-response($ka, mk-response(mk-request(%('upgrade' => 'websocket')), 200));
+    is $ka.pending, 0, 'Upgrade 请求不登记';
+
+    feed-response($ka, mk-response(mk-request(), 200, %('connection' => 'close')));
+    is $ka.pending, 0, 'Connection: close 不登记';
+
+    feed-response($ka, mk-response(mk-request({}, '1.0')));
+    is $ka.pending, 0, 'HTTP/1.0 不登记';
+};
+
+subtest '空闲超时后关闭连接' => {
+    my $ka = KeepAlive.new(timeout => 0.3);
+    my %live = live-response($ka, mk-response(mk-request()));
+    is $ka.pending, 1, '已登记计时器';
+    await Promise.anyof(%live<ended>, Promise.in(2));
+    ok %live<ended>.status ~~ Kept, '响应流已结束（连接关闭）';
+    is $ka.pending, 0, '计时器已清理';
+};
+
+subtest '新请求取消空闲计时' => {
+    my $ka = KeepAlive.new(timeout => 0.3);
+    my %live = live-response($ka, mk-response(mk-request()));
+    is $ka.pending, 1, '已登记计时器';
+
+    my $done = Promise.new;
+    $ka.request-transform.transformer(supply { emit mk-request() }).tap(
+        -> $r { },
+        done => { $done.keep },
+    );
+    await $done;
+    is $ka.pending, 0, '新请求取消计时';
+
+    await Promise.anyof(%live<ended>, Promise.in(0.8));
+    nok %live<ended>.status ~~ Kept, '连接保持打开';
+};
+
+subtest 'timeout 为 0 时禁用 keep-alive' => {
+    my $ka = KeepAlive.new(timeout => 0);
+    my %live = live-response($ka, mk-response(mk-request()));
+    await Promise.anyof(%live<ended>, Promise.in(1));
+    ok %live<ended>.status ~~ Kept, '响应后关闭连接';
+    is %live<out>[0].header('connection'), 'close', '添加 Connection: close';
+};
+
+subtest 'timeout 为 0 时不关闭升级与流式响应' => {
+    my $ka = KeepAlive.new(timeout => 0);
+
+    my %ws = live-response($ka, mk-response(mk-request(%('upgrade' => 'websocket', 'connection' => 'Upgrade')), 101, %('upgrade' => 'websocket')));
+    nok %ws<out>[0].has-header('connection'), '升级响应不添加 Connection';
+    await Promise.anyof(%ws<ended>, Promise.in(0.5));
+    nok %ws<ended>.status ~~ Kept, '升级连接保持打开';
+
+    my %sse = live-response($ka, mk-response(mk-request(), 200, %('content-type' => 'text/event-stream')));
+    nok %sse<out>[0].has-header('connection'), 'SSE 不添加 Connection';
+    await Promise.anyof(%sse<ended>, Promise.in(0.5));
+    nok %sse<ended>.status ~~ Kept, 'SSE 保持打开';
+};
+
+done-testing;
