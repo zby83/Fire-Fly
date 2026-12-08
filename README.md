@@ -657,6 +657,21 @@ Cro::HTTP::Router 对照实现见 [bench/cro-baseline.raku](bench/cro-baseline.r
 
 `request-timeout` 默认关闭，以上数据未开启；开启（30 秒）后每请求增加一个工作线程与定时器，本机 `GET /` 实测约 15% 吞吐损失，需要防慢处理器拖垮服务时再打开。
 
+## gRPC-Web 基准
+
+[bench/grpc-web.raku](bench/grpc-web.raku) 在同一个进程里起一个 gRPC-Web 服务，并发多客户端跑一元回显与服务端流，输出吞吐与延迟分位，结束时打印服务端 gRPC 指标：
+
+```powershell
+raku -Ilib bench\grpc-web.raku --duration=10 --clients=4
+raku -Ilib bench\grpc-web.raku --text      # base64 文本模式
+```
+
+- 方法：`bench.Echo/Echo`（回显请求字节）与 `bench.Echo/Stream`（固定条数服务端流），挂载在 `/grpc` 下。
+- `--stream-every` 控制每 N 次一元请求穿插一次流请求，0 表示只压一元；`--payload-size` / `--stream-messages` 调整负载与流长度。
+- 输出一元与流的成功/错误数、吞吐，以及延迟的 min / mean / p50 / p95 / p99 / max。
+- 结束时的 `firefly_grpc_requests_total` / `firefly_grpc_stream_messages_total` 应与客户端统计一致，可用于校验指标记录路径。
+- text 模式服务端逐帧 base64，`decode-base64` 在纯 Raku 下约 20ms/次，吞吐显著低于二进制模式，这是 Base64 实现开销而非协议本身。
+
 ## 长稳测试
 
 [bench/soak.raku](bench/soak.raku) 在同一个进程里起一个 FireFly 服务，并并发跑三类长连接客户端，用来观察持续收发、断线重连与指标回落：

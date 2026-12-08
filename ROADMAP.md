@@ -48,7 +48,7 @@
 
 ### P2 延后（v1.1+，按需）
 
-- gRPC-Web（一元 + 服务端流）：已完成（v1.1.0，`FireFly::GRPC::Web`、`t/26`）；v1.1.1 补齐消息大小上限、`GRPCError`、指标与 `grpc-web-cors` 预设。
+- gRPC-Web（一元 + 服务端流）：已完成（v1.1.0，`FireFly::GRPC::Web`、`t/26`）；v1.1.1 补齐消息大小上限、`GRPCError`、指标与 `grpc-web-cors` 预设；`bench/grpc-web.raku` 覆盖一元与流的吞吐、延迟分位及服务端指标校验。
 - GraphQL 可选适配（先验证 `GraphQL:ver<0.6.2>` 可维护性）。
 - 模板、静态站点等非核心能力：保持不做。
 
