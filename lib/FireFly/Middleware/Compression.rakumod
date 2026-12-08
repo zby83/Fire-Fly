@@ -43,15 +43,57 @@ sub gzip-compress(Blob $data, Int :$level = 6 --> Blob) is export {
 }
 
 # 解压 gzip 数据，供 gRPC-Web 等需要读取 gzip 消息的场景使用。
-# 非 Windows 环境交给系统 gzip：Cro 先加载系统 libz 后，Compress::Zlib::Raw
-# 自带的同名库会被动态链接器去重，inflate 系列调用会段错误（见 t/12 的历史处理）。
+# Linux 上直接绑定系统 zlib：Cro 会先加载系统 libz，Compress::Zlib::Raw 自带的
+# inflate 在同名库去重后会段错误（见 t/12 的历史处理）；直接调用系统 zlib 可避免。
+# 系统 zlib 不可用时退回 gzip 命令；Windows 使用 Compress::Zlib::Raw 自带实现。
 sub gzip-decompress(Blob $data --> Blob) is export {
     if $*DISTRO.is-win {
         gzip-decompress-native($data)
     }
     else {
-        gzip-decompress-external($data)
+        my $out = gzip-decompress-system($data);
+        $out.defined ?? $out !! gzip-decompress-external($data)
     }
+}
+
+my constant SYS_Z_OK         = 0;
+my constant SYS_Z_STREAM_END = 1;
+my constant SYS_Z_BUF_ERROR  = -5;
+my constant SYS_Z_NO_FLUSH   = 0;
+
+sub sys-zlib-version(--> Str) is native('z') is symbol('zlibVersion') {*}
+sub sys-inflate-init2(z_stream $s, int32 $bits, Str $ver, int32 $size --> int32)
+    is native('z') is symbol('inflateInit2_') {*}
+sub sys-inflate(z_stream $s, int32 $flush --> int32) is native('z') is symbol('inflate') {*}
+sub sys-inflate-end(z_stream $s --> int32) is native('z') is symbol('inflateEnd') {*}
+
+# 返回 Nil 表示系统 zlib 初始化失败（交给外部 gzip），数据损坏时抛异常。
+my sub gzip-decompress-system(Blob $data) {
+    my $strm = z_stream.new;
+    my $rc = sys-inflate-init2($strm, 47, sys-zlib-version(), nativesizeof(z_stream));
+    return Nil unless $rc == SYS_Z_OK;
+    $strm.set-input($data);
+
+    my $out = buf8.new;
+    my Int $chunk-size = 65536;
+    loop {
+        my $buf = buf8.allocate($chunk-size);
+        $strm.set-output($buf);
+        $rc = sys-inflate($strm, SYS_Z_NO_FLUSH);
+        my Int $produced = $chunk-size - $strm.avail-out;
+        $out.append($buf.subbuf(0, $produced)) if $produced > 0;
+        last if $rc == SYS_Z_STREAM_END;
+        if $rc != SYS_Z_OK && $rc != SYS_Z_BUF_ERROR {
+            sys-inflate-end($strm);
+            die "invalid gzip stream: $rc";
+        }
+        if $produced == 0 && $strm.avail-in == 0 {
+            sys-inflate-end($strm);
+            die 'truncated gzip stream';
+        }
+    }
+    sys-inflate-end($strm);
+    $out.Blob
 }
 
 my sub gzip-decompress-native(Blob $data --> Blob) {

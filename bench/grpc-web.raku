@@ -6,6 +6,7 @@ use Cro::HTTP::Server;
 use FireFly::App;
 use FireFly::GRPC::Web;
 use FireFly::Metrics;
+use FireFly::Middleware::Compression;
 
 # gRPC-Web 基准：自启本地服务，多客户端并发跑一元回显与服务端流，
 # 统计吞吐与延迟分位，结束后打印服务端 gRPC 指标。
@@ -22,13 +23,17 @@ use FireFly::Metrics;
 #   --stream-messages 每次流式响应的消息条数，默认 10
 #   --stream-every    每 N 次一元请求穿插一次流式请求，0 表示不跑流式，默认 10
 #   --text            使用 application/grpc-web-text+proto（base64），默认二进制
+#   --gzip            协商 gzip 响应压缩（grpc-accept-encoding: gzip）
+#   --request-gzip    用 gzip 压缩请求消息（grpc-encoding: gzip）
 sub MAIN(Int :$duration = 10,
          Int :$clients = 4,
          Int :$port = 8197,
          Int :$payload-size = 64,
          Int :$stream-messages = 10,
          Int :$stream-every = 10,
-         Bool :$text = False) {
+         Bool :$text = False,
+         Bool :$gzip = False,
+         Bool :$request-gzip = False) {
 
     die '--clients 必须大于 0' unless $clients > 0;
     die '--payload-size 不能为负' if $payload-size < 0;
@@ -60,8 +65,26 @@ sub MAIN(Int :$duration = 10,
     my $until = now + $duration;
     my Instant $started = now;
 
-    say "gRPC-Web 基准：{$text ?? 'text' !! 'binary'} 模式，{$clients} 客户端，"
+    my Str $mode = $text ?? 'text' !! 'binary';
+    $mode ~= '+gzip-req' if $request-gzip;
+    $mode ~= '+gzip-resp' if $gzip;
+    say "gRPC-Web 基准：$mode 模式，{$clients} 客户端，"
         ~ "{$duration}s，payload {$payload-size}B，流 {$stream-messages} 条，端口 {$port}";
+
+    # 仅声明需要协商的编码，避免在验收阶段改变服务端默认路径。
+    my @gzip-headers;
+    @gzip-headers.push: 'grpc-accept-encoding' => 'gzip' if $gzip;
+    @gzip-headers.push: 'grpc-encoding' => 'gzip' if $request-gzip;
+
+    # 请求压缩：数据帧置 0x01 标志，负载为 gzip 流。
+    sub request-frame(Blob $payload --> Blob) {
+        $request-gzip ?? grpc-frame(gzip-compress($payload), :flag(0x01)) !! grpc-frame($payload)
+    }
+
+    # 响应解压：服务端接受 gzip 时每条数据帧都带 0x01 标志。
+    sub data-payload($frame --> Blob) {
+        ($frame<flag> +& 0x01) ?? gzip-decompress($frame<data>) !! $frame<data>
+    }
 
     # ---- 客户端 ----
 
@@ -111,12 +134,13 @@ sub MAIN(Int :$duration = 10,
                 my $res = await $client.post(
                     "$base/grpc/bench.Echo/Echo",
                     content-type => $ctype,
-                    body         => encode-request(grpc-frame($payload-blob)),
+                    headers      => @gzip-headers,
+                    body         => encode-request(request-frame($payload-blob)),
                 );
                 my @frames = grpc-parse-frames(decode-response($res));
                 my @data = @frames.grep({ ($_<flag> +& 0x80) == 0 });
                 $ok = @data.elems == 1
-                    && @data[0]<data> eq $payload-blob
+                    && data-payload(@data[0]) eq $payload-blob
                     && trailer-code(@frames) == 0;
                 CATCH { default { $ok = False } }
             }
@@ -135,7 +159,8 @@ sub MAIN(Int :$duration = 10,
                     my $res = await $client.post(
                         "$base/grpc/bench.Echo/Stream",
                         content-type => $ctype,
-                        body         => encode-request(grpc-frame(Buf.new)),
+                        headers      => @gzip-headers,
+                        body         => encode-request(request-frame(Buf.new)),
                     );
                     my @frames = grpc-parse-frames(decode-response($res));
                     my @data = @frames.grep({ ($_<flag> +& 0x80) == 0 });

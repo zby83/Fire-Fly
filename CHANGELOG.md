@@ -2,6 +2,17 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.8.1 — 解压改用系统 zlib
+
+### 修复
+
+- `gzip-decompress` 在 Linux 上改为直接 NativeCall 绑定系统 `z` 库（`inflateInit2_` / `inflate` / `inflateEnd`，复用 `Compress::Zlib::Raw` 的 `z_stream` 结构），不再为每个请求启动 `gzip -dc` 子进程；系统 zlib 初始化失败时仍回退外部 `gzip`，Windows 继续使用原生 `inflate`。
+- 性能基准（WSL Fedora，4 客户端，一元回显）：请求 + 响应 gzip 的吞吐从外部进程方案的 27.7 req/s（mean 71.87ms）恢复到 208.6（64B）/ 212.7（4KiB）req/s，mean 18.65 / 19.06ms，与未压缩基线 229.1 / 234.7 req/s 接近。
+
+### 兼容性
+
+- 纯实现调整：`gzip-decompress` 签名、返回类型与错误语义不变。
+
 ## v1.8.0 — gRPC-Web：deadline 传播与消息压缩
 
 ### 新增
