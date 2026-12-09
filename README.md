@@ -78,7 +78,7 @@ raku -Ilib bin\myapp --port=3000
 raku -I<fire-fly 仓库>\lib -Ilib bin\myapp --port=3000
 ```
 
-要求：Rakudo（MoarVM）+ Cro::HTTP + Cro::WebSocket + JSON::Fast + Compress::Zlib::Raw + GraphQL + Digest::SHA256::Native。
+要求：Rakudo（MoarVM）+ Cro::HTTP + Cro::WebSocket + JSON::Fast + Compress::Zlib::Raw + Digest::SHA256::Native。GraphQL 为可选依赖，需在使用 `FireFly::GraphQL` 前另行 `zef install GraphQL`。
 
 ## 示例
 
@@ -481,7 +481,13 @@ $app.intercept('Setup', grpc-web-cors(origins => ('https://example.com',)));
 
 ### GraphQL（FireFly::GraphQL）
 
-基于 [GraphQL](https://raku.land/zef:jaguarv/GraphQL) 模块（`GraphQL:ver<0.6.2+>`，随 FireFly 一起安装）的 HTTP 适配，schema 用 SDL 字符串或文件描述：
+基于 [GraphQL](https://raku.land/zef:jaguarv/GraphQL) 模块的 HTTP 适配。GraphQL 是**可选依赖**，不随 FireFly 一起安装；使用前请先安装（`GraphQL:ver<0.6.2+>`）：
+
+```powershell
+zef install GraphQL
+```
+
+未安装时 `FireFly::GraphQL` 会在首次使用时报错提示安装，`t/28-graphql` 测试会自动跳过。schema 用 SDL 字符串或文件描述：
 
 ```raku
 use FireFly::GraphQL;

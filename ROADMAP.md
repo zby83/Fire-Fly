@@ -50,7 +50,7 @@
 
 - gRPC-Web（一元 + 服务端流）：已完成（v1.1.0，`FireFly::GRPC::Web`、`t/26`）；v1.1.1 补齐消息大小上限、`GRPCError`、指标与 `grpc-web-cors` 预设；`bench/grpc-web.raku` 覆盖一元与流的吞吐、延迟分位及服务端指标校验；v1.8.0 补齐 `grpc-timeout` deadline 传播与 `grpc-encoding` gzip 消息压缩；v1.8.1 将 Linux 解压改为系统 zlib 绑定（失败回退 `gzip -dc`），消除逐请求子进程开销；v1.9.0 新增 `gzip-min-size` 响应压缩阈值。
 - GraphQL 可选适配：已完成（v1.4.0，`FireFly::GraphQL`、`t/28`）；验证 `GraphQL:ver<0.6.2+>`（需 `Text::Wrap`）可用，按模块封装 POST / GET、变量与操作名、请求校验与错误语义，执行加锁规避模块内部状态串扰。
-- GraphQL 工程化：已完成（v1.5.0）；新增 `max-depth` / `max-complexity` 查询限制与 APQ 持久化查询（预注册、自动登记、`persisted-only` 白名单、GET `extensions`），依赖 `Digest::SHA256::Native`。
+- GraphQL 工程化：已完成（v1.5.0）；新增 `max-depth` / `max-complexity` 查询限制与 APQ 持久化查询（预注册、自动登记、`persisted-only` 白名单、GET `extensions`），依赖 `Digest::SHA256::Native`。v1.14.0 起 GraphQL 改为可选依赖，默认不随 FireFly 安装。
 - 多实例扩展：已完成（v1.6.0，`FireFly::Bus` + `t/29`）；`Bus` 发布订阅抽象与 `MemoryBus` 实现，`WebSocketHub(:$bus, :$node-id)` 跨实例房间广播（按需订阅、空房间退订、节点内不重复投递），`SessionStorage` 角色使会话可共享（`load` / `save`），外部 Redis / NATS 后端按同一接口实现。Redis 后端已完成（v1.7.0，`FireFly::Bus::Redis` + `t/30`，无第三方依赖、断线自动重连）。
 - 路由分组 / 前缀挂载与静态资源缓存：已完成（v1.12.0）；`App.group` 嵌套前缀、`App.mount` 挂载子应用（任意方法、路径改写与恢复），静态文件 `max-age` 与 `.gz` 预压缩（独立 ETag、`Vary`、Range 退回原文件）。
 - 安全与协商助手：已完成（v1.13.0）；`FireFly::Cookie` 签名 Cookie（HMAC-SHA256、名称纳入签名、常量时间比较），`FireFly::Middleware::CSRF` 签名双提交防护（安全方法轮换下发、请求头/表单校验、路径豁免），`Context.preferred-type` / `accepts-type` / `respond` 内容协商（q 值、通配、`Vary: Accept`）。
@@ -87,6 +87,7 @@
 | v1.11.0 | 已完成：gRPC-Web 缓冲式客户端流（2026-12-09） | `GRPCWeb.add-client-stream`：读完整请求体后把 0..N 条消息交给处理器，返回一元/服务端流；明确不支持双向交错；`t/26` 扩至 32 个子测试 |
 | v1.12.0 | 已完成：路由分组/挂载与静态缓存（2026-12-09） | `App.group` 嵌套前缀、`App.mount` 子应用挂载（通配方法、path 改写/恢复、OPTIONS 下沉）；`static-files` 新增 `max-age` 与 `precompressed`（`.gz`、独立 ETag、`Vary`、Range 退回）；`t/32`、`t/10` |
 | v1.13.0 | 已完成：签名 Cookie、CSRF 与内容协商（2026-12-09） | `FireFly::Cookie`（HMAC-SHA256、名称参与签名、常量时间比较）、`Context.set-signed-cookie` / `signed-cookie`；`FireFly::Middleware::CSRF`（签名双提交、安全方法轮换、路径豁免、403 problem+json）；`Context.preferred-type` / `accepts-type` / `respond`（q 值、通配、`Vary: Accept`）；`t/33`、`t/34` |
+| v1.14.0 | 已完成：GraphQL 改为可选依赖（2026-12-09） | `GraphQL` 移出 `depends`；`FireFly::GraphQL` 运行时懒加载、去编译期类型引用；未安装时 `t/28` 自动跳过、示例跳过端点；`zef install .` 不再编译 GraphQL |
 
 ## 四、需要拍板的决策
 

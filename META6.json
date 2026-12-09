@@ -1,6 +1,6 @@
 {
   "name": "FireFly",
-  "version": "1.13.0",
+  "version": "1.14.0",
   "authors": ["Rakuish"],
   "auth": "zef:skyter10086",
   "license": "Artistic-2.0",
@@ -48,8 +48,7 @@
     "Base64",
     "Digest::SHA1::Native",
     "Digest::SHA256::Native",
-    "Compress::Zlib::Raw",
-    "GraphQL:ver<0.6.2+>"
+    "Compress::Zlib::Raw"
   ],
   "test-depends": [
     "Test"

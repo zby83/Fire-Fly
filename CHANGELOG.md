@@ -2,6 +2,19 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.14.0 — GraphQL 改为可选依赖
+
+### 变更
+
+- `GraphQL` 从 `depends` 移出，改为可选依赖：`zef install .` 不再安装或编译 GraphQL，也不再出现其在 6.d 下的前向兼容警告。
+- `FireFly::GraphQL` 改为运行时懒加载（`require GraphQL` + 动态符号查找），编译期不再引用 `GraphQL::*` 类型；未安装 GraphQL 时首次使用会报错提示 `zef install GraphQL`。
+- `t/28-graphql` 在未安装 GraphQL 时自动 `plan skip-all`；已安装时照常执行。
+- `examples/MyApp` 在未安装 GraphQL 时跳过 GraphQL 端点，其余演示功能不受影响。
+
+### 兼容性
+
+- 纯依赖声明调整，公开 API 不变；已安装 GraphQL 的用户行为与 v1.13.0 一致。
+
 ## v1.13.0 — 签名 Cookie、CSRF 与内容协商
 
 ### 新增

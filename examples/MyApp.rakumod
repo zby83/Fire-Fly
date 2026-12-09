@@ -83,9 +83,11 @@ HTML
     });
     $grpc.install($app, prefix => '/grpc');
 
-    # GraphQL：SDL 描述 schema，解析器按具名参数接收字段参数
-    my $counter = 0;
-    my Str $schema = q:to/SDL/;
+    # GraphQL 为可选依赖：未安装时跳过该端点，其余功能不受影响
+    if (try { require GraphQL; True }) {
+        # GraphQL：SDL 描述 schema，解析器按具名参数接收字段参数
+        my $counter = 0;
+        my Str $schema = q:to/SDL/;
 type Query {
     hello(name: String!): String
     user(id: ID!): User
@@ -94,21 +96,22 @@ type User { id: ID!, name: String! }
 type Mutation { bump: Int! }
 SDL
 
-    my $gql = GraphQLService.new(
-        :$schema,
-        max-depth      => 8,
-        max-complexity => 100,
-        resolvers => %(
-            Query => %(
-                hello => sub (:$name) { "Hello $name" },
-                user  => sub (:$id) { %( id => $id, name => 'Ada' ) },
+        my $gql = GraphQLService.new(
+            :$schema,
+            max-depth      => 8,
+            max-complexity => 100,
+            resolvers => %(
+                Query => %(
+                    hello => sub (:$name) { "Hello $name" },
+                    user  => sub (:$id) { %( id => $id, name => 'Ada' ) },
+                ),
+                Mutation => %(
+                    bump => sub { ++$counter },
+                ),
             ),
-            Mutation => %(
-                bump => sub { ++$counter },
-            ),
-        ),
-    );
-    $gql.install($app, path => '/graphql');
+        );
+        $gql.install($app, path => '/graphql');
+    }
 
     # 静态文件：public 目录相对本模块定位，不依赖启动时的工作目录
     $app.add('GET', '/static/{*path}', static-files(root => $public.Str));

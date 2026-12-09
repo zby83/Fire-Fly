@@ -10,6 +10,10 @@ use FireFly::Context;
 use FireFly::GraphQL;
 use FireFly::Status;
 
+# GraphQL 是可选依赖：未安装时整体跳过，避免 `zef install .` 的测试阶段失败
+my Bool $graphql-available = (try { require GraphQL; True }) // False;
+plan skip-all => 'GraphQL 未安装（可选依赖），跳过' unless $graphql-available;
+
 class FakeRequest {
     has %.h;
     method header($name) { %!h{$name.lc} }

@@ -4,7 +4,13 @@ use Digest::SHA256::Native;
 use JSON::Fast;
 use FireFly::Status;
 use FireFly::Context;
-use GraphQL;
+
+# GraphQL 是可选依赖：运行时按需加载，编译期不引用任何 GraphQL::* 类型。
+# 注意：require 的符号只在同一词法作用域可见，因此 require 与间接查找必须放在同一个子程序里。
+my sub gql-schema-class(--> Mu) {
+    require GraphQL;
+    ::('GraphQL::Schema');
+}
 
 # 统计选择集的最大深度与字段数量（复杂度）；fragment 按展开计数，重复 spread 防环。
 # 超过 $cap 个字段后提前停止，避免嵌套 fragment 展开造成指数级遍历。
@@ -18,12 +24,14 @@ sub measure-selections(@selections, %fragments, Int $cap = 100_000 --> List) {
         for @sels -> $sel {
             return if $cost > $cap;
 
-            if $sel ~~ GraphQL::QueryField {
+            # 类名形如 GraphQL::...::QueryField，这里只比较末段以兼容不同命名空间
+            my Str $kind = $sel.^name.split('::')[*-1];
+            if $kind eq 'QueryField' {
                 $cost++;
                 $max-depth = $depth if $depth > $max-depth;
                 walk($sel.selectionset, $depth + 1) if $sel.selectionset.elems;
             }
-            elsif $sel ~~ GraphQL::FragmentSpread {
+            elsif $kind eq 'FragmentSpread' {
                 next if %active{$sel.name};
                 my $frag = %fragments{$sel.name};
                 next unless $frag.defined;
@@ -31,7 +39,7 @@ sub measure-selections(@selections, %fragments, Int $cap = 100_000 --> List) {
                 walk($frag.selectionset, $depth);
                 %active{$sel.name} = False;
             }
-            elsif $sel ~~ GraphQL::InlineFragment {
+            elsif $kind eq 'InlineFragment' {
                 walk($sel.selectionset, $depth) if $sel.selectionset.elems;
             }
         }
@@ -56,7 +64,7 @@ sub measure-selections(@selections, %fragments, Int $cap = 100_000 --> List) {
 # 解析器按 GraphQL 模块的约定使用具名参数，例如：
 #   sub (:$name) { "Hello $name" }
 class GraphQLService is export {
-    has GraphQL::Schema $!schema;
+    has $!schema;
     has Lock $!lock .= new;
 
     # 是否允许 GET 查询（GraphQL over HTTP 建议只允许 query 操作）
@@ -91,7 +99,11 @@ class GraphQLService is export {
             if $schema.defined && $schema-file.defined;
 
         my Str $sdl = $schema.defined ?? $schema !! $schema-file.IO.slurp;
-        $!schema = GraphQL::Schema.new($sdl, resolvers => (%resolvers // %()));
+        my $schema-class;
+        my $loaded = try { $schema-class = gql-schema-class(); True };
+        die 'FireFly::GraphQL 需要 GraphQL 模块，请先安装：zef install GraphQL'
+            unless $loaded;
+        $!schema = $schema-class.new($sdl, resolvers => (%resolvers // %()));
 
         $!max-depth = $max-depth if $max-depth.defined;
         $!max-complexity = $max-complexity if $max-complexity.defined;
@@ -106,7 +118,7 @@ class GraphQLService is export {
     }
 
     # 底层 GraphQL::Schema，便于测试或二次扩展
-    method schema(--> GraphQL::Schema) { $!schema }
+    method schema() { $!schema }
 
     # 注册一条持久化查询，返回其 sha256（小写十六进制）
     method register-persisted(Str $query --> Str) {
