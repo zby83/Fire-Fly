@@ -1,6 +1,6 @@
 {
   "name": "FireFly",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "authors": ["Rakuish"],
   "auth": "zef:skyter10086",
   "license": "Artistic-2.0",
@@ -8,6 +8,7 @@
   "provides": {
     "FireFly::Status": "lib/FireFly/Status.rakumod",
     "FireFly::Context": "lib/FireFly/Context.rakumod",
+    "FireFly::Cookie": "lib/FireFly/Cookie.rakumod",
     "FireFly::Handler": "lib/FireFly/Handler.rakumod",
     "FireFly::Router": "lib/FireFly/Router.rakumod",
     "FireFly::Pipeline": "lib/FireFly/Pipeline.rakumod",
@@ -28,6 +29,7 @@
     "FireFly::Middleware::AccessLog": "lib/FireFly/Middleware/AccessLog.rakumod",
     "FireFly::Middleware::CORS": "lib/FireFly/Middleware/CORS.rakumod",
     "FireFly::Middleware::Compression": "lib/FireFly/Middleware/Compression.rakumod",
+    "FireFly::Middleware::CSRF": "lib/FireFly/Middleware/CSRF.rakumod",
     "FireFly::Static": "lib/FireFly/Static.rakumod",
     "FireFly::Session": "lib/FireFly/Session.rakumod",
     "FireFly::Session::Redis": "lib/FireFly/Session/Redis.rakumod",

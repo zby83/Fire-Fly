@@ -1,0 +1,108 @@
+use Test;
+use lib 'lib';
+use Cro::HTTP::Request;
+use FireFly::App;
+
+my $app = App.new;
+$app.add('GET', '/pick', -> $ctx {
+    $ctx.respond(
+        json => { $ctx.json(%( format => 'json' )) },
+        html => { $ctx.html('<b>html</b>') },
+    );
+});
+$app.add('GET', '/fallback', -> $ctx {
+    $ctx.respond(
+        json => { $ctx.json(%( format => 'json' )) },
+        html => { $ctx.html('html') },
+        :default<json>,
+    );
+});
+$app.add('GET', '/types', -> $ctx {
+    $ctx.text($ctx.preferred-type('application/json', 'text/html', 'text/plain'))
+});
+$app.add('GET', '/array', -> $ctx {
+    $ctx.text($ctx.preferred-type(['application/json', 'text/html']))
+});
+$app.add('GET', '/accepts-json', -> $ctx {
+    $ctx.text($ctx.accepts-type('application/json') ?? 'yes' !! 'no')
+});
+$app.add('GET', '/accepts-html', -> $ctx {
+    $ctx.text($ctx.accepts-type('text/html') ?? 'yes' !! 'no')
+});
+$app.compile;
+
+sub do-req(Str $target, %headers = {}) {
+    my $req = Cro::HTTP::Request.new(
+        method => 'GET', target => $target, http-version => '1.1'
+    );
+    $req.append-header($_, %headers{$_}.Str) for %headers.keys;
+    $app.handle($req)
+}
+
+sub body-text($res --> Str) {
+    $res.body-blob.result.decode('utf-8')
+}
+
+subtest '精确 Accept 选择对应变体' => {
+    my $json = do-req('/pick', %(accept => 'application/json'));
+    is $json.status, 200, '200';
+    like $json.content-type.Str, /'application/json'/, 'JSON 变体';
+    is $json.body.result<format>, 'json', '执行 json 处理器';
+
+    my $html = do-req('/pick', %(accept => 'text/html'));
+    like $html.content-type.Str, /'text/html'/, 'HTML 变体';
+    is body-text($html), '<b>html</b>', '执行 html 处理器';
+};
+
+subtest 'q 值决定优先级' => {
+    my $res = do-req('/pick', %(accept => 'text/html;q=0.9, application/json;q=0.5'));
+    like $res.content-type.Str, /'text/html'/, 'q 更高的 HTML 胜出';
+    is body-text($res), '<b>html</b>', '内容正确';
+};
+
+subtest '通配与无 Accept 回退' => {
+    like do-req('/pick', %(accept => 'application/*')).content-type.Str,
+        /'application/json'/, 'application/* 匹配 JSON';
+
+    my $none = do-req('/pick');
+    like $none.content-type.Str, /'application/json'/, '无 Accept 回退首个变体';
+};
+
+subtest '无可接受类型时回退 default' => {
+    my $res = do-req('/fallback', %(accept => 'application/xml'));
+    is $res.status, 200, '200';
+    is body-text($res), '{"format":"json"}', '无匹配回退 default 指定的变体';
+
+    my $zero = do-req('/pick', %(accept => 'text/html;q=0'));
+    like $zero.content-type.Str, /'application/json'/, 'q=0 的变体被排除，选中另一变体';
+};
+
+subtest 'preferred-type 解析' => {
+    is body-text(do-req('/types', %(accept => 'text/*;q=0.9, application/json;q=0.8'))),
+        'text/html', 'text/* 匹配 text/html 且 q 更高';
+    is body-text(do-req('/types', %(accept => 'application/json;q=0.5, text/html;q=0.9'))),
+        'text/html', 'q 值排序';
+    is body-text(do-req('/types', %(accept => 'image/png'))),
+        'application/json', '无匹配回退首个';
+    is body-text(do-req('/types')),
+        'application/json', '无 Accept 回退首个';
+    is body-text(do-req('/array', %(accept => 'text/html'))),
+        'text/html', '接受数组写法';
+};
+
+subtest 'accepts-type' => {
+    is body-text(do-req('/accepts-json', %(accept => 'application/json'))), 'yes',
+        '接受 application/json';
+    is body-text(do-req('/accepts-html', %(accept => 'application/json'))), 'no',
+        '不接受 text/html';
+    is body-text(do-req('/accepts-json', %(accept => 'text/*'))), 'no',
+        'text/* 不匹配 application/json';
+    is body-text(do-req('/accepts-json')), 'yes', '无 Accept 视为接受';
+};
+
+subtest '协商响应带 Vary: Accept' => {
+    is do-req('/pick', %(accept => 'application/json')).header('vary'), 'Accept',
+        'Vary: Accept';
+};
+
+done-testing;

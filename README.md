@@ -165,6 +165,8 @@ $app.mount('/admin', $admin);        # GET /admin/users、POST /admin/...
 - 查询参数：`$ctx.query`（Hash）与 `$ctx.query-param('q')`；自动做 URL 解码，重复键以最后一个为准。
 - 表单：`$ctx.form` / `$ctx.form-value('name')`，支持 `application/x-www-form-urlencoded` 与 `multipart/form-data` 文本字段；文件字段用 `$ctx.form-files`，值为 `%(filename, content-type, data => Blob)`。
 - Cookie：读取 `$ctx.cookie('sid')` / `$ctx.cookies`；写入用 `$ctx.set-cookie('sid', 'v', :max-age(3600), :secure)`，同一次响应可写多条。
+- 签名 Cookie：`$ctx.set-signed-cookie('uid', 'alice', secret => $secret)` / `$ctx.signed-cookie('uid', secret => $secret)`，签名基于 HMAC-SHA256，篡改或换名读取返回 `''`。
+- 内容协商：`$ctx.preferred-type(...)`（按 `Accept` 与 q 值选择）、`$ctx.accepts-type(...)`（判断客户端是否接受）、`$ctx.respond(json => {...}, html => {...}, :default<json>)`（选择并执行变体，自动追加 `Vary: Accept`）。
 - 响应助手：`text` / `html` / `json` / `redirect` / `halt`。
 - 其它：`header` / `headers` / `set-params` / `attrs` / `status` / `body` / `content-type`。
 
@@ -175,6 +177,23 @@ $app.add('POST', '/upload', -> $ctx {
     $ctx.json({ title => $title, size => $file<data>.bytes });
 });
 ```
+
+内容协商示例：
+
+```raku
+$app.add('GET', '/items/{id:int}', -> $ctx {
+    my %user = %( id => $ctx.params<id>.Int, name => 'alice' );
+    $ctx.respond(
+        json => { $ctx.json(%user) },
+        html => { $ctx.html("<h1>{%user<name>}</h1>") },
+        :default<json>,
+    );
+});
+```
+
+- 精确匹配优先于 `type/*`，再优先于 `*/*`；同一精度下取 q 值更高者，`q=0` 视为不可接受。
+- 无 `Accept`、无可接受类型时回退 `:default`；未指定 `default` 时按类型名字典序取首个（常见情况下 JSON 优先）。
+- 变体既可写成零参块（闭包捕获 `$ctx`），也可写成 `-> $ctx { ... }`。
 
 ### 传输层保护（FireFly::Adapter::Cro）
 
@@ -693,6 +712,43 @@ $app.intercept('Setup', session-middleware($store));
 - 会话值必须可序列化为 JSON（字符串、数字、数组、Hash 等）。
 - 连接失败时丢弃旧连接并重试一次，仍失败则抛错：会话宁可报错也不静默丢失状态（与总线后端“尽力投递”的取舍不同）。
 - `t/31-session-redis` 在检测到 Redis（默认 `127.0.0.1:6379`，可用 `REDIS_HOST` / `REDIS_PORT` 覆盖）时运行，否则整组跳过。
+
+### 签名 Cookie 与 CSRF（FireFly::Cookie / FireFly::Middleware::CSRF）
+
+签名 Cookie 使用 HMAC-SHA256 防止篡改，Cookie 名参与签名，避免同名值被挪用到其它 Cookie：
+
+```raku
+my Str $secret = %*ENV<FIREFLY_SECRET>;
+
+$app.add('GET', '/login', -> $ctx {
+    $ctx.set-signed-cookie('uid', 'alice', secret => $secret, :secure);
+    $ctx.text('ok')
+});
+
+$app.add('GET', '/me', -> $ctx {
+    $ctx.text($ctx.signed-cookie('uid', secret => $secret))   # 缺失或篡改返回 ''
+});
+```
+
+CSRF 中间件采用「签名双提交」：安全方法自动下发令牌，非安全方法要求请求头或表单字段与 Cookie 完全一致且签名有效：
+
+```raku
+use FireFly::Middleware::CSRF;
+
+$app.intercept('Setup', csrf(secret => $secret, except => ['/webhooks']));
+
+$app.add('GET', '/form', -> $ctx {
+    my Str $token = $ctx.attrs<csrf-token>;
+    $ctx.html("<form method=\"post\"><input type=\"hidden\" name=\"csrf-token\" value=\"$token\"></form>")
+});
+```
+
+- 默认 Cookie 名 `firefly.csrf`、请求头 `X-CSRF-Token`、表单字段 `csrf-token`，均可在 `csrf(...)` 中配置。
+- `GET` / `HEAD` / `OPTIONS` / `TRACE` 放行；缺失或损坏的令牌会在安全方法上自动轮换下发。
+- `except` 为路径前缀白名单（如 Webhook、健康检查），这些路径跳过校验。
+- 默认 `SameSite=Lax`、`HttpOnly=False`，便于前端从 Cookie 读取令牌回填请求头；纯服务端渲染表单可设 `http-only => True`。
+- 多实例部署必须显式传入相同 `secret`；未传入时按进程随机生成。
+- 校验失败返回 `403` + `application/problem+json`。
 
 ### 多实例扩展（FireFly::Bus）
 

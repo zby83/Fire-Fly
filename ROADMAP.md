@@ -53,6 +53,7 @@
 - GraphQL 工程化：已完成（v1.5.0）；新增 `max-depth` / `max-complexity` 查询限制与 APQ 持久化查询（预注册、自动登记、`persisted-only` 白名单、GET `extensions`），依赖 `Digest::SHA256::Native`。
 - 多实例扩展：已完成（v1.6.0，`FireFly::Bus` + `t/29`）；`Bus` 发布订阅抽象与 `MemoryBus` 实现，`WebSocketHub(:$bus, :$node-id)` 跨实例房间广播（按需订阅、空房间退订、节点内不重复投递），`SessionStorage` 角色使会话可共享（`load` / `save`），外部 Redis / NATS 后端按同一接口实现。Redis 后端已完成（v1.7.0，`FireFly::Bus::Redis` + `t/30`，无第三方依赖、断线自动重连）。
 - 路由分组 / 前缀挂载与静态资源缓存：已完成（v1.12.0）；`App.group` 嵌套前缀、`App.mount` 挂载子应用（任意方法、路径改写与恢复），静态文件 `max-age` 与 `.gz` 预压缩（独立 ETag、`Vary`、Range 退回原文件）。
+- 安全与协商助手：已完成（v1.13.0）；`FireFly::Cookie` 签名 Cookie（HMAC-SHA256、名称纳入签名、常量时间比较），`FireFly::Middleware::CSRF` 签名双提交防护（安全方法轮换下发、请求头/表单校验、路径豁免），`Context.preferred-type` / `accepts-type` / `respond` 内容协商（q 值、通配、`Vary: Accept`）。
 - 模板渲染、静态站点生成等非核心能力：保持不做。
 
 ## 三、版本节奏
@@ -85,6 +86,7 @@
 | v1.10.0 | 已完成：Redis 会话存储（2026-12-09） | `FireFly::Session::Redis`（`SessionRedis does SessionStorage`）：会话 JSON 存于 Redis、`SET ... EX ttl`、重连重试；`t/31`（无 Redis 自动跳过） |
 | v1.11.0 | 已完成：gRPC-Web 缓冲式客户端流（2026-12-09） | `GRPCWeb.add-client-stream`：读完整请求体后把 0..N 条消息交给处理器，返回一元/服务端流；明确不支持双向交错；`t/26` 扩至 32 个子测试 |
 | v1.12.0 | 已完成：路由分组/挂载与静态缓存（2026-12-09） | `App.group` 嵌套前缀、`App.mount` 子应用挂载（通配方法、path 改写/恢复、OPTIONS 下沉）；`static-files` 新增 `max-age` 与 `precompressed`（`.gz`、独立 ETag、`Vary`、Range 退回）；`t/32`、`t/10` |
+| v1.13.0 | 已完成：签名 Cookie、CSRF 与内容协商（2026-12-09） | `FireFly::Cookie`（HMAC-SHA256、名称参与签名、常量时间比较）、`Context.set-signed-cookie` / `signed-cookie`；`FireFly::Middleware::CSRF`（签名双提交、安全方法轮换、路径豁免、403 problem+json）；`Context.preferred-type` / `accepts-type` / `respond`（q 值、通配、`Vary: Accept`）；`t/33`、`t/34` |
 
 ## 四、需要拍板的决策
 

@@ -2,6 +2,24 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.13.0 — 签名 Cookie、CSRF 与内容协商
+
+### 新增
+
+- `FireFly::Cookie`：基于 HMAC-SHA256 的签名 Cookie（`signed-cookie-value` / `verify-signed-cookie`），签名覆盖 Cookie 名与值，常量时间比较；纯复用 `Digest::SHA256::Native` 与 `Base64`，无新增依赖。
+- `Context.set-signed-cookie` / `Context.signed-cookie`：读写签名 Cookie，篡改、格式损坏或换名读取返回 `''`。
+- `FireFly::Middleware::CSRF`：签名双提交 CSRF 中间件。
+  - 安全方法（GET/HEAD/OPTIONS/TRACE）放行并在缺失/损坏时轮换令牌；令牌同时写入 `$ctx.attrs<csrf-token>` 供表单渲染。
+  - 非安全方法要求 `X-CSRF-Token` 请求头或 `csrf-token` 表单字段与 Cookie 一致且签名有效，否则返回 `403 application/problem+json`。
+  - 支持 `cookie-name` / `header-name` / `form-field` / `except` 路径前缀白名单 / `secure` / `http-only` / `same-site` / `max-age` / `secret`。
+- `Context.preferred-type` / `accepts-type`：解析 `Accept` 与 q 值，支持精确、`type/*`、`*/*` 匹配。
+- `Context.respond(json => {...}, html => {...}, :default<...>)`：按内容协商选择并执行变体，自动追加 `Vary: Accept`；变体可为零参块或接收 `$ctx` 的块。
+- 新增 `t/33-csrf`（10 个子测试）与 `t/34-negotiation`（7 个子测试）。
+
+### 兼容性
+
+- 纯新增：既有 Cookie、中间件与响应助手行为不变。
+
 ## v1.12.0 — 路由分组/挂载与静态资源缓存
 
 ### 新增

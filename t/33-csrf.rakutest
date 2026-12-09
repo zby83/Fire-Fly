@@ -1,0 +1,147 @@
+use Test;
+use lib 'lib';
+use Cro::HTTP::Request;
+use FireFly::App;
+use FireFly::Middleware::CSRF;
+
+my Str $secret = 'test-secret-please-change';
+
+my $app = App.new;
+$app.add('GET', '/login', -> $ctx {
+    $ctx.set-signed-cookie('user', 'alice', secret => $secret, :max-age(60));
+    $ctx.text('ok')
+});
+$app.add('GET', '/me', -> $ctx {
+    $ctx.text($ctx.signed-cookie('user', secret => $secret))
+});
+$app.add('GET', '/admin', -> $ctx {
+    $ctx.text($ctx.signed-cookie('admin', secret => $secret))
+});
+$app.compile;
+
+my $csrf-app = App.new;
+$csrf-app.add('GET', '/', -> $ctx { $ctx.text('home') });
+$csrf-app.add('GET', '/token', -> $ctx { $ctx.text($ctx.attrs<csrf-token> // '') });
+$csrf-app.add('POST', '/submit', -> $ctx { $ctx.text('accepted') });
+$csrf-app.add('POST', '/webhook', -> $ctx { $ctx.text('hook') });
+$csrf-app.intercept('Setup', csrf(secret => 'csrf-secret', except => ['/webhook']));
+$csrf-app.compile;
+
+sub do-req($app, Str $method, Str $target, %headers = {}, :$body) {
+    my $req = Cro::HTTP::Request.new(
+        method => $method, target => $target, http-version => '1.1'
+    );
+    $req.append-header($_, %headers{$_}.Str) for %headers.keys;
+    $app.handle($req, |($body.defined ?? (:$body) !! ()))
+}
+
+# 从 Set-Cookie 头中取出指定 Cookie 的值
+sub cookie-value($res, Str $name --> Str) {
+    my Str $sc = $res.header('set-cookie') // '';
+    for $sc.split(';') -> $part {
+        my Str $p = $part.trim;
+        return $p.substr($name.chars + 1) if $p.starts-with("$name=");
+    }
+    ''
+}
+
+sub body-text($res --> Str) {
+    $res.body-blob.result.decode('utf-8')
+}
+
+subtest '签名 Cookie 往返' => {
+    my $login = do-req($app, 'GET', '/login');
+    my Str $token = cookie-value($login, 'user');
+    ok $token.chars > 0, '下发签名 Cookie';
+    like $login.header('set-cookie'), /'Max-Age=60'/, '保留 Cookie 属性';
+
+    my $me = do-req($app, 'GET', '/me', %(cookie => "user=$token"));
+    is body-text($me), 'alice', '校验通过并还原值';
+};
+
+subtest '签名 Cookie 篡改与名称挪用被拒绝' => {
+    my Str $token = cookie-value(do-req($app, 'GET', '/login'), 'user');
+    my Str $tampered = $token;
+    $tampered.substr-rw($tampered.chars - 1, 1) = ($tampered.substr(*-1) eq 'A' ?? 'B' !! 'A');
+
+    is body-text(do-req($app, 'GET', '/me', %(cookie => "user=$tampered"))), '',
+        '签名被篡改返回空';
+    is body-text(do-req($app, 'GET', '/admin', %(cookie => "admin=$token"))), '',
+        '换 Cookie 名后签名失效';
+    is body-text(do-req($app, 'GET', '/me', %(cookie => 'user=garbage'))), '',
+        '损坏格式返回空';
+};
+
+subtest 'CSRF 安全方法放行并下发令牌' => {
+    my $res = do-req($csrf-app, 'GET', '/');
+    is $res.status, 200, '200';
+    my Str $token = cookie-value($res, 'firefly.csrf');
+    ok $token.chars > 0, '生成签名令牌';
+    like $res.header('set-cookie'), /'SameSite=Lax'/, 'SameSite';
+    nok ($res.header('set-cookie') // '') ~~ /'HttpOnly'/, '默认不带 HttpOnly（便于前端读取）';
+};
+
+subtest 'CSRF 缺失或错误令牌返回 403' => {
+    my $res = do-req($csrf-app, 'POST', '/submit');
+    is $res.status, 403, '无 Cookie 与令牌 → 403';
+    like $res.content-type.Str, /application\/problem\+json/, 'problem+json';
+};
+
+subtest 'CSRF 请求头令牌校验' => {
+    my Str $token = cookie-value(do-req($csrf-app, 'GET', '/'), 'firefly.csrf');
+
+    my $ok = do-req($csrf-app, 'POST', '/submit', %(
+        cookie         => "firefly.csrf=$token",
+        'x-csrf-token' => $token,
+    ));
+    is $ok.status, 200, 'Cookie + 请求头一致 → 通过';
+    is body-text($ok), 'accepted', '处理器被执行';
+
+    my $bad = do-req($csrf-app, 'POST', '/submit', %(
+        cookie         => "firefly.csrf=$token",
+        'x-csrf-token' => 'wrong',
+    ));
+    is $bad.status, 403, '请求头不一致 → 403';
+};
+
+subtest 'CSRF 表单字段令牌校验' => {
+    my Str $token = cookie-value(do-req($csrf-app, 'GET', '/'), 'firefly.csrf');
+    my $res = do-req($csrf-app, 'POST', '/submit', %(
+        cookie         => "firefly.csrf=$token",
+        'content-type' => 'application/x-www-form-urlencoded',
+    ), body => "csrf-token=$token".encode('utf-8'));
+    is $res.status, 200, '表单字段与 Cookie 一致 → 通过';
+};
+
+subtest 'CSRF 篡改 Cookie 被拒绝' => {
+    my Str $token = cookie-value(do-req($csrf-app, 'GET', '/'), 'firefly.csrf');
+    my Str $tampered = $token;
+    $tampered.substr-rw($tampered.chars - 1, 1) = ($tampered.substr(*-1) eq 'A' ?? 'B' !! 'A');
+
+    my $res = do-req($csrf-app, 'POST', '/submit', %(
+        cookie         => "firefly.csrf=$tampered",
+        'x-csrf-token' => $tampered,
+    ));
+    is $res.status, 403, '签名无效 → 403';
+};
+
+subtest 'CSRF 豁免路径' => {
+    my $res = do-req($csrf-app, 'POST', '/webhook');
+    is $res.status, 200, '豁免路径无需令牌';
+};
+
+subtest 'CSRF 令牌注入 attrs' => {
+    my Str $token = cookie-value(do-req($csrf-app, 'GET', '/'), 'firefly.csrf');
+    my $res = do-req($csrf-app, 'GET', '/token', %(cookie => "firefly.csrf=$token"));
+    is body-text($res), $token, 'attrs<csrf-token> 可直接用于表单渲染';
+};
+
+subtest 'CSRF 损坏 Cookie 在安全方法上轮换' => {
+    my $res = do-req($csrf-app, 'GET', '/', %(cookie => 'firefly.csrf=broken'));
+    is $res.status, 200, '200';
+    my Str $fresh = cookie-value($res, 'firefly.csrf');
+    ok $fresh.chars > 0, '重新下发令牌';
+    isnt $fresh, 'broken', '新令牌替换损坏值';
+};
+
+done-testing;
