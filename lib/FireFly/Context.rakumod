@@ -36,7 +36,7 @@ sub parse-pairs(Str:D $s --> Hash) {
 class Context is export {
     has $.request;
     has Str $.method = '';
-    has Str $.path = '';
+    has Str $.path is rw = '';
     has Str $.original-target = '';
     has Bool $.original-head = False;
 

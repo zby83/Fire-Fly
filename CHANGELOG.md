@@ -2,6 +2,22 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.12.0 — 路由分组/挂载与静态资源缓存
+
+### 新增
+
+- `App.group($prefix, &body)`：分组回调内注册的路由统一加前缀，支持嵌套；前缀自动补/去斜杠，只影响路径，不改变全局中间件。
+- `App.mount($prefix, $sub-app)`：把子应用（含自身中间件与 404 处理）挂到前缀下，任意 HTTP 方法转发；子应用处理期间 `$ctx.path` 改写为去掉前缀的路径，返回后恢复。
+  - 精确前缀命中子应用根路由 `/`；`OPTIONS` 交给子应用的方法表回答；挂载路由优先级低于同路径的具体路由。
+  - `Router` 支持通配方法路由（内部 `'*'`），用于实现挂载。
+- `static-files(max-age => N)`：下发 `Cache-Control: public, max-age=N`。
+- `static-files(precompressed => True)`：客户端接受 gzip 且存在更新的同名 `.gz` 时直接返回预压缩文件，带 `Content-Encoding: gzip`、独立 `ETag` 与 `Vary: Accept-Encoding`；`Range` 请求退回原始文件。
+- `t/32-router-group` 新增 7 个子测试；`t/10-static` 新增 5 个子测试覆盖缓存头与预压缩。
+
+### 兼容性
+
+- 纯新增：`add` / 现有静态文件行为与响应头不变（不传新参数时不下发 `Cache-Control`）。
+
 ## v1.11.0 — gRPC-Web 缓冲式客户端流
 
 ### 新增

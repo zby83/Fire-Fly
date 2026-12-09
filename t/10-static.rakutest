@@ -3,10 +3,12 @@ use lib 'lib';
 use Cro::HTTP::Request;
 use FireFly::App;
 use FireFly::Static;
+use FireFly::Middleware::Compression;
 
 my $dir = $*TMPDIR.add('firefly-static-' ~ (100000..999999).pick);
 $dir.mkdir;
 $dir.add('hello.txt').spurt('hello world');
+$dir.add('hello.txt.gz').spurt(gzip-compress('hello world'.encode('utf-8')));
 $dir.add('a b.txt').spurt('space');
 $dir.add('data.json').spurt('{"ok":true}');
 $dir.add('sub').mkdir;
@@ -37,6 +39,20 @@ sub body-text($res --> Str) {
     $res.body-blob.result.decode('utf-8')
 }
 
+# 开启 Cache-Control 与预压缩的实例
+my $cache-app = App.new;
+$cache-app.add('GET', '/assets/{*path}',
+    static-files(root => $dir.Str, max-age => 3600, precompressed => True));
+$cache-app.compile;
+
+sub do-cache-req(Str $method, Str $target, %headers = {}) {
+    my $req = Cro::HTTP::Request.new(
+        method => $method, target => $target, http-version => '1.1'
+    );
+    $req.append-header($_, %headers{$_}.Str) for %headers.keys;
+    $cache-app.handle($req)
+}
+
 subtest 'GET 文件与缓存头' => {
     my $res = do-req('GET', '/assets/hello.txt');
     is $res.status, 200, '200';
@@ -45,6 +61,38 @@ subtest 'GET 文件与缓存头' => {
     like $res.header('etag'), /^ '"'/, 'etag';
     like $res.header('last-modified'), /'GMT' $/, 'last-modified';
     is $res.header('accept-ranges'), 'bytes', 'accept-ranges';
+    nok $res.header('cache-control').defined, '默认不发 cache-control';
+};
+
+subtest 'Cache-Control 可配置' => {
+    is do-cache-req('GET', '/assets/hello.txt').header('cache-control'),
+        'public, max-age=3600', 'max-age';
+};
+
+subtest '预压缩 .gz 优先' => {
+    my $res = do-cache-req('GET', '/assets/hello.txt', %('accept-encoding' => 'gzip'));
+    is $res.status, 200, '200';
+    is $res.header('content-encoding'), 'gzip', 'content-encoding';
+    like $res.header('vary'), /'Accept-Encoding'/, 'vary';
+    like $res.content-type.Str, /'text/plain'/, 'content-type 取自原文件名';
+    is gzip-decompress($res.body-blob.result).decode('utf-8'), 'hello world', '解压后内容';
+    like $res.header('etag'), /'-gz"'\s*$/, 'gzip 表示使用独立 etag';
+};
+
+subtest '不接受 gzip 时返回原文件' => {
+    my $res = do-cache-req('GET', '/assets/hello.txt');
+    is $res.status, 200, '200';
+    nok $res.header('content-encoding').defined, '无 content-encoding';
+    is body-text($res), 'hello world', '原始内容';
+    like $res.header('vary'), /'Accept-Encoding'/, '仍声明 vary';
+};
+
+subtest 'Range 请求不走预压缩' => {
+    my $res = do-cache-req('GET', '/assets/hello.txt',
+        %(range => 'bytes=0-4', 'accept-encoding' => 'gzip'));
+    is $res.status, 206, '206';
+    nok $res.header('content-encoding').defined, '无 content-encoding';
+    is body-text($res), 'hello', '按原始字节切片';
 };
 
 subtest 'HEAD 保留长度不带 body' => {

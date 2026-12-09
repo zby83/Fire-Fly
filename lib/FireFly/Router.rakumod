@@ -42,7 +42,8 @@ class Router is export {
         my $m = $method.uc;
         my @segs = self!parse-template($tmpl);
 
-        if @segs.grep(*.kind ne 'static').elems == 0 {
+        # 通配方法（'*'）用于挂载子应用：不进入静态表，按普通路由参与匹配
+        if $m ne '*' && @segs.grep(*.kind ne 'static').elems == 0 {
             my $path = @segs.elems == 0 ?? '/' !! '/' ~ @segs.map(*.value).join('/');
             %!static{$m}{$path} = &handler;
             return;
@@ -92,7 +93,7 @@ class Router is export {
             my $params = self!match-segs($r, @segs);
             next unless $params.defined;
 
-            if $r.method eq $m {
+            if $r.method eq $m || $r.method eq '*' {
                 return RouteMatch.new(
                     matched => True,
                     handler => $r.handler,
@@ -130,6 +131,8 @@ class Router is export {
         }
         my @segs = self!segments($p);
         for @!sorted -> $r {
+            # 通配路由（挂载）方法未知，交给子应用自己回答 OPTIONS
+            next if $r.method eq '*';
             @methods.push: $r.method if self!match-segs($r, @segs).defined;
         }
         @methods.unique.sort.List

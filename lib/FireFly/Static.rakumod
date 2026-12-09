@@ -118,15 +118,26 @@ sub read-range(IO::Path $file, Int $start, Int $len --> Blob) {
     $fh.read($len)
 }
 
+# 客户端是否接受 gzip（忽略 q 值等细节）
+sub accepts-gzip(Str $ae --> Bool) {
+    return False unless $ae.chars;
+    so $ae.split(',').map({ .split(';')[0].trim.lc }).first({ $_ eq 'gzip' || $_ eq '*' });
+}
+
 # 静态文件处理器。两种用法等价：
 #   $app.add('GET', '/assets/{*path}', static-files(root => 'public'));
 #   $app.add('GET', '/assets/{*path}', -> $ctx { static-files($ctx, root => 'public') });
 # 也支持挂在任意路径：没有 param<path> 时退回请求路径本身。
-multi sub static-files(Str :$root is required, Str :$index = 'index.html' --> Callable) is export {
-    -> $ctx { static-files($ctx, :$root, :$index) }
+#
+# :max-age      下发 Cache-Control: public, max-age=N（不传则不发）
+# :precompressed 客户端接受 gzip 且存在同名 .gz（比原文件新）时直接返回压缩文件
+multi sub static-files(Str :$root is required, Str :$index = 'index.html',
+                       Int :$max-age, Bool :$precompressed = False --> Callable) is export {
+    -> $ctx { static-files($ctx, :$root, :$index, :$max-age, :$precompressed) }
 }
 
-multi sub static-files($ctx, Str :$root is required, Str :$index = 'index.html' --> Any) is export {
+multi sub static-files($ctx, Str :$root is required, Str :$index = 'index.html',
+                       Int :$max-age, Bool :$precompressed = False --> Any) is export {
     my $method = $ctx.method;
     unless $method eq 'GET' || $method eq 'HEAD' {
         $ctx.header('allow', 'GET, HEAD');
@@ -166,15 +177,32 @@ multi sub static-files($ctx, Str :$root is required, Str :$index = 'index.html' 
         return $ctx.halt(:status(404), :msg('Not Found'));
     }
 
-    my Int $size = $file.s;
-    my Instant $mtime = $file.modified;
-    my $etag = '"' ~ $size ~ '-' ~ $mtime.Int ~ '"';
+    my $range = $ctx.request-header('range');
+
+    # 预压缩：无 Range 且客户端接受 gzip 时，优先返回比原文件新的同名 .gz
+    my Str $encoding = '';
+    my IO::Path $served = $file;
+    $ctx.append-header('vary', 'Accept-Encoding') if $precompressed;
+    if $precompressed && !$range.chars && accepts-gzip($ctx.request-header('accept-encoding')) {
+        my $gz = $file.parent.add($file.basename ~ '.gz');
+        if $gz.e && $gz.f && $gz.s > 0 && $gz.modified >= $file.modified {
+            $served = $gz;
+            $encoding = 'gzip';
+        }
+    }
+
+    my Int $size = $served.s;
+    my Instant $mtime = $served.modified;
+    # 同一资源的不同表示（identity / gzip）用不同 ETag，避免缓存串味
+    my $etag = '"' ~ $size ~ '-' ~ $mtime.Int ~ ($encoding ?? '-gz' !! '') ~ '"';
     my $last-modified = http-date($mtime);
 
     $ctx.content-type = mime-type-for($file.basename);
     $ctx.header('etag', $etag);
     $ctx.header('last-modified', $last-modified);
     $ctx.header('accept-ranges', 'bytes');
+    $ctx.header('cache-control', "public, max-age={$max-age.Int}") with $max-age;
+    $ctx.header('content-encoding', 'gzip') if $encoding.chars;
 
     # 条件请求：If-None-Match 优先于 If-Modified-Since
     my $inm = $ctx.request-header('if-none-match');
@@ -197,7 +225,6 @@ multi sub static-files($ctx, Str :$root is required, Str :$index = 'index.html' 
         }
     }
 
-    my $range = $ctx.request-header('range');
     my $r = $range.chars ?? parse-range($range, $size) !! %(mode => 'ignore');
 
     if $r<mode> eq 'invalid' {
@@ -213,11 +240,11 @@ multi sub static-files($ctx, Str :$root is required, Str :$index = 'index.html' 
         $ctx.status = 206;
         $ctx.header('content-range', "bytes $r<start>-$r<end>/$size");
         $ctx.header('content-length', $len.Str);
-        $ctx.body = read-range($file, $r<start>, $len) if $method eq 'GET';
+        $ctx.body = read-range($served, $r<start>, $len) if $method eq 'GET';
         return Stop;
     }
 
     $ctx.header('content-length', $size.Str);
-    $ctx.body = $file.slurp(:bin) if $method eq 'GET';
+    $ctx.body = $served.slurp(:bin) if $method eq 'GET';
     Stop
 }

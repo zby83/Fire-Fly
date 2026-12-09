@@ -126,6 +126,31 @@ curl.exe -b cookies.txt http://127.0.0.1:3000/me
 - 静态段优先于动态段；路径存在但方法不符时返回 405 + `Allow`；`HEAD` 回退到 `GET`。
 - 不支持运行时正则（Raku 无法在运行时构造 Regex），复杂匹配请放在处理器里。
 
+### 路由分组与挂载（FireFly::App）
+
+`$app.group(prefix, &body)` 为回调内注册的路由统一加前缀，可嵌套；分组只影响路径，不改变全局中间件：
+
+```raku
+$app.group('/api', -> $g {
+    $g.add('GET', '/users', -> $ctx { ... });        # GET /api/users
+    $g.group('/v1', -> $g1 {
+        $g1.add('GET', '/ping', -> $ctx { ... });    # GET /api/v1/ping
+    });
+});
+```
+
+`$app.mount(prefix, $sub-app)` 把另一个 `App`（含它自己的中间件与 404 处理）挂到前缀下，任意方法都转发：
+
+```raku
+my $admin = App.new;
+$admin.add('GET', '/users', -> $ctx { ... });
+$app.mount('/admin', $admin);        # GET /admin/users、POST /admin/...
+```
+
+- 精确前缀（如 `/admin`）匹配子应用的根路由 `/`；前缀结尾斜杠会被规范化。
+- 子应用处理时 `$ctx.path` 改写为去掉前缀后的路径，返回后恢复，外层中间件始终看到原始路径。
+- 挂载路由优先级低于同路径的具体路由；`OPTIONS` 交给子应用自己的方法表回答。
+
 ### 中间件（FireFly::Pipeline / App）
 
 - `$app.intercept(Str $phase, &fn, Int :$order = 0)`，签名固定为 `-> $ctx, &next { ... }`。
@@ -574,6 +599,20 @@ $app.add('GET', '/assets/{*path}', static-files(root => 'public'));
 - 条件请求：`ETag`（size + mtime）与 `Last-Modified`，支持 `If-None-Match` / `If-Modified-Since` → `304`。
 - 单区间 `Range` → `206` + `Content-Range`；非法区间 → `416`；多区间退化为完整响应。
 - 常见扩展名映射 Content-Type，未命中回退 `application/octet-stream`。
+
+可选参数：
+
+| 参数 | 说明 |
+| --- | --- |
+| `max-age => 3600` | 下发 `Cache-Control: public, max-age=N`（不传则不发该头） |
+| `precompressed => True` | 客户端接受 gzip 且存在比原文件新的同名 `.gz` 时直接返回压缩文件，带 `Content-Encoding: gzip` 与独立 `ETag`；响应声明 `Vary: Accept-Encoding`；`Range` 请求退回原始文件 |
+
+```raku
+$app.add('GET', '/assets/{*path}',
+    static-files(root => 'public', max-age => 3600, precompressed => True));
+```
+
+预压缩文件可由构建流程生成，例如 `gzip -k public/app.js` → `public/app.js.gz`。
 
 ### CORS（FireFly::Middleware::CORS）
 

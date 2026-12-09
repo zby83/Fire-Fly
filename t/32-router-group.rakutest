@@ -1,0 +1,103 @@
+use Test;
+use lib 'lib';
+use Cro::HTTP::Request;
+use FireFly::App;
+
+my $app = App.new;
+$app.add('GET', '/top', -> $ctx { $ctx.text('top') });
+
+$app.group('/api', -> $g {
+    $g.add('GET', '/', -> $ctx { $ctx.text('api-root') });
+    $g.add('GET', '/users', -> $ctx { $ctx.text('api-users') });
+    $g.add('GET', '/users/{id:int}', -> $ctx { $ctx.json({ id => $ctx.params<id>.Int }) });
+    $g.group('/v1', -> $g1 {
+        $g1.add('GET', '/ping', -> $ctx { $ctx.text('pong') });
+    });
+});
+
+# 无前导斜杠的前缀也会被规范化
+$app.group('extra', -> $g {
+    $g.add('GET', '/ok', -> $ctx { $ctx.text('extra-ok') });
+});
+
+my $sub = App.new;
+$sub.intercept('Setup', -> $ctx, &next { $ctx.header('x-sub', '1'); &next($ctx) });
+$sub.add('GET', '/', -> $ctx { $ctx.text('sub-root') });
+$sub.add('GET', '/items/{id:int}', -> $ctx {
+    $ctx.json({ id => $ctx.params<id>.Int, path => $ctx.path })
+});
+$sub.add('POST', '/items', -> $ctx { $ctx.text('created', :status(201)) });
+
+$app.mount('/admin/', $sub);
+
+# 外层中间件在子应用处理完后应看到原始路径
+$app.intercept('Setup', -> $ctx, &next {
+    my $st = &next($ctx);
+    $ctx.header('x-outer-path', $ctx.path);
+    $st
+});
+
+$app.compile;
+
+sub do-req(Str $method, Str $target) {
+    $app.handle(Cro::HTTP::Request.new(
+        method => $method, target => $target, http-version => '1.1'
+    ))
+}
+
+subtest '分组前缀与根路径' => {
+    is do-req('GET', '/api/users').body.result, 'api-users', '/api/users';
+    is do-req('GET', '/api').body.result, 'api-root', '/api 命中组内 /';
+    is do-req('GET', '/users').status, 404, '无前缀路径不命中';
+    is do-req('GET', '/top').body.result, 'top', '未分组的父路由不受影响';
+};
+
+subtest '分组内动态参数与嵌套分组' => {
+    my $res = do-req('GET', '/api/users/7');
+    is $res.status, 200, '状态码';
+    is-deeply $res.body.result, %(id => 7), '路径参数';
+    is do-req('GET', '/api/v1/ping').body.result, 'pong', '嵌套分组';
+    is do-req('GET', '/api/ping').status, 404, '嵌套前缀不越级';
+};
+
+subtest '无前导斜杠的前缀' => {
+    is do-req('GET', '/extra/ok').body.result, 'extra-ok', '自动补 /';
+};
+
+subtest '挂载子应用' => {
+    my $root = do-req('GET', '/admin');
+    is $root.body.result, 'sub-root', '精确前缀命中子应用 /';
+    is $root.header('x-sub'), '1', '子应用中间件生效';
+
+    my $res = do-req('GET', '/admin/items/9');
+    is $res.status, 200, '状态码';
+    is-deeply $res.body.result, %(id => 9, path => '/items/9'), '子应用看到去掉前缀的 path';
+
+    my $post = do-req('POST', '/admin/items');
+    is $post.status, 201, '任意方法转发到子应用';
+    is $post.body.result, 'created', '子应用响应体';
+};
+
+subtest '外层中间件看到原始路径' => {
+    is do-req('GET', '/admin/items/9').header('x-outer-path'), '/admin/items/9', '路径已恢复';
+    is do-req('GET', '/top').header('x-outer-path'), '/top', '未挂载路径不受影响';
+};
+
+subtest '挂载与分组的 OPTIONS' => {
+    my $g = do-req('OPTIONS', '/api/users');
+    is $g.status, 204, '分组路由 OPTIONS';
+    like $g.header('allow'), /'GET'/, 'Allow 含 GET';
+
+    my $m = do-req('OPTIONS', '/admin/items/9');
+    is $m.status, 204, '挂载路径交给子应用处理 OPTIONS';
+    like $m.header('allow'), /'GET'/, '子应用 Allow';
+};
+
+subtest '挂载的 HEAD 与 404' => {
+    my $head = do-req('HEAD', '/admin/items/9');
+    is $head.status, 200, 'HEAD 沿用 GET';
+    is $head.body-blob.result.elems, 0, 'HEAD 无 body';
+    is do-req('GET', '/admin/nope').status, 404, '子应用返回 404';
+};
+
+done-testing;
