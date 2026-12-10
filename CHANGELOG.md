@@ -2,6 +2,26 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.16.2 — MCP 工具面 L0 清单化（短描述 + 按需 resource 披露）
+
+### 新增
+
+- `.tool()` 新增 `:full-description` 参数：完整散文描述 + 示例，存到 tool 元信息里但**不在** `tools/list` 里返回。
+- `tools/list` 返回时自动过滤掉 `fullDescription` 字段，只保留 `description`（短描述）+ `inputSchema` + `outputSchema`。
+- `install()` 自动为声明了 `full-description` 的工具注册 `firefly://index/tools/<name>` resource，内容为 JSON（含 `name` / `description` / `fullDescription` / 可选 `outputSchema`），不重复 `inputSchema`（`tools/list` 里已有）。
+- 已存在的 `firefly://index/tools/<name>` resource 不会被自动注册覆盖。
+- `auto-index-resources => False` 可关闭自动注册。
+
+### 设计约定（命名规范）
+
+- 工具名建议 `<域>_<动词>_<对象>`（如 `fs_read_file`、`data_query_sql`），名字本身承担检索信号。
+- 短描述 `description` 建议 4~6 字，供模型在 `tools/list` 里第一眼定位；完整描述 `full-description` 按需取。
+- artifact 工具（`read_artifact` / `grep_artifact`）无 `full-description`，不自动注册 resource，保持简洁。
+
+### 兼容性
+
+- 纯新增，对未传 `full-description` 的旧代码零影响：工具注册行为不变，`tools/list` 只少了一个不存在的字段。
+
 ## v1.16.1 — MCP 工具数量硬约束
 
 ### 新增

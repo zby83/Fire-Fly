@@ -1,0 +1,126 @@
+use Test;
+use lib 'lib';
+
+use JSON::Fast;
+use FireFly::RPC::JSONRPC;
+use FireFly::MCP;
+
+# P2：工具面 L0 清单化——短描述进 tools/list，完整描述塞 resource 按需披露
+
+sub new-mcp(Bool :$auto-index = True, Bool :$artifact-tools = True --> MCP) {
+    MCP.new(name => 'p2-test', auto-index-resources => $auto-index,
+            artifact-tools => $artifact-tools);
+}
+
+sub install(MCP $mcp --> JSONRPC) {
+    my $rpc = JSONRPC.new;
+    $mcp.install($rpc);
+    $rpc
+}
+
+sub call($rpc, Str $method, %params = %(), Int $id = 1) {
+    $rpc.handle-payload(to-json({
+        jsonrpc => '2.0', id => $id, method => $method, params => %params
+    }, :!pretty));
+}
+
+subtest 'tools/list 只返回短描述，fullDescription 被过滤' => {
+    my $mcp = new-mcp();
+    $mcp.tool('db_query', 'SQL 查询', { type => 'object' }, -> %a { %( rows => [] ) },
+        full-description => "执行 SQL 查询。\n\n参数：connection 为连接名，sql 为查询文本。\n\n示例：\n  db_query(connection => 'main', sql => 'SELECT * FROM users')");
+    $mcp.tool('db_conn', '打开连接', { type => 'object' }, -> %a { %( ok => True ) });
+    my $rpc = install($mcp);
+
+    my $list = call($rpc, 'tools/list');
+    for $list<result><tools>.Array -> %t {
+        nok %t<fullDescription>:exists, "tools/list 不暴露 fullDescription：{%t<name>}";
+        ok %t<inputSchema>:exists, "tools/list 保留 inputSchema：{%t<name>}";
+        ok %t<description>:exists, "tools/list 保留 description：{%t<name>}";
+    }
+    is $list<result><tools>.first({ $_<name> eq 'db_query' })<description>, 'SQL 查询',
+        '短描述原样保留';
+};
+
+subtest '有 full-description 的工具自动注册 firefly://index/tools/<name>' => {
+    my $mcp = new-mcp();
+    $mcp.tool('db_query', 'SQL 查询', { type => 'object' }, -> %a { %( rows => [] ) },
+        full-description => "执行 SQL 查询。\n\n示例：db_query(sql => '...')");
+    # db_conn 没传 full-description，不应注册 resource
+    $mcp.tool('db_conn', '打开连接', { type => 'object' }, -> %a { %( ok => True ) });
+    my $rpc = install($mcp);
+
+    my $rlist = call($rpc, 'resources/list');
+    my @uris = $rlist<result><resources>.map(*<uri>);
+    ok @uris.grep({ $_ eq 'firefly://index/tools/db_query' }),
+        'db_query 有 full-description → 自动注册 resource';
+    nok @uris.grep({ $_ eq 'firefly://index/tools/db_conn' }).Bool,
+        'db_conn 无 full-description → 不注册 resource';
+
+    # artifact 工具也没传 full-description，不应注册
+    nok @uris.grep({ $_ eq 'firefly://index/tools/read_artifact' }).Bool,
+        'artifact 工具无 full-description → 不注册 resource';
+};
+
+subtest 'resources/read 能取到完整描述（不含 inputSchema）' => {
+    my $mcp = new-mcp();
+    $mcp.tool('db_query', 'SQL 查询', { type => 'object' }, -> %a { %( rows => [] ) },
+        full-description => "执行 SQL 查询。\n\n参数：connection / sql。\n\n示例：db_query(sql => 'SELECT 1')");
+    my $rpc = install($mcp);
+
+    my $read = call($rpc, 'resources/read', %(
+        uri => 'firefly://index/tools/db_query'
+    ));
+    is $read<result><contents>.elems, 1, '返回 1 个 text 内容块';
+
+    my $body;
+    lives-ok { $body = from-json($read<result><contents>[0]<text>) }, '内容是合法 JSON';
+    is $body<name>, 'db_query', 'JSON 里有 name';
+    is $body<description>, 'SQL 查询', 'JSON 里有短 description';
+    ok $body<fullDescription>.defined, 'JSON 里有 fullDescription';
+    like $body<fullDescription>, /SQL/, 'fullDescription 是完整文本';
+    nok $body<inputSchema>:exists, 'resource 里不重复 inputSchema（tools/list 已有）';
+};
+
+subtest 'auto-index-resources => False 不自动注册' => {
+    my $mcp = new-mcp(:auto-index(False));
+    $mcp.tool('db_query', 'SQL 查询', { type => 'object' }, -> %a { %( rows => [] ) },
+        full-description => "执行 SQL 查询。");
+    my $rpc = install($mcp);
+
+    my $rlist = call($rpc, 'resources/list');
+    nok $rlist<result><resources>.grep({ $_<uri>.starts-with('firefly://index/tools') }).Bool,
+        '关闭 auto-index-resources 后无自动注册的 tool resource';
+};
+
+subtest '手动注册的 firefly://index/tools/<name> 不被自动注册覆盖' => {
+    my $mcp = new-mcp();
+    $mcp.resource('firefly://index/tools/manual', '手动', -> $uri { '手动内容' },
+        mime-type => 'text/plain', description => '手动注册');
+    $mcp.tool('manual', '手动工具', { type => 'object' }, -> %a { 1 },
+        full-description => "自动注册不会覆盖已有的");
+    my $rpc = install($mcp);
+
+    my $read = call($rpc, 'resources/read', %(
+        uri => 'firefly://index/tools/manual'
+    ));
+    is $read<result><contents>[0]<text>, '手动内容', '手动注册的 resource 内容不变';
+};
+
+subtest '命名规范建议（文档层面）' => {
+    # 这里只验证命名不影响功能，规范由文档说明
+    my $mcp = new-mcp();
+    # 规范命名：<域>_<动词>_<对象>
+    $mcp.tool('fs_read_file', '读文件', { type => 'object' }, -> %a { '内容' },
+        full-description => '读取文件内容。');
+    $mcp.tool('data_query_sql', 'SQL 查询', { type => 'object' }, -> %a { [] },
+        full-description => '执行 SQL 查询。');
+    lives-ok { install($mcp) }, '规范命名正常安装';
+
+    my $rpc = install($mcp);
+    my $rlist = call($rpc, 'resources/list');
+    my @uris = $rlist<result><resources>.map(*<uri>);
+    ok @uris.grep({ $_ eq 'firefly://index/tools/fs_read_file' }),
+        'fs_read_file 有 index resource';
+};
+
+done-testing;

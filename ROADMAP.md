@@ -93,6 +93,7 @@
 | v1.15.1 | 已完成：修复暂存仓库未传递（2026-12-10） | 仓库链序列化补充 `CompUnit::Repository::Staging`；全新 Debian 13 上 `zef install .` 实测通过 |
 | v1.16.0 | 已完成：MCP 结果 Token 预算（2026-12-10） | 大结果落盘 + 信封（`result-max-chars` / `artifact-dir` / `artifact-ttl`）、`read_artifact` / `grep_artifact`、`structuredContent` 双份计费修复；`t/36` |
 | v1.16.1 | 已完成：MCP 工具数量硬约束（2026-12-10） | `tool-max`（默认 8，0 不限）、`.tool()` 预检 + `install()` 兜底；错误提示建议拆 server；`t/37` |
+| v1.16.2 | 已完成：MCP 工具面 L0 清单化（2026-12-10） | `full-description` 参数、`tools/list` 过滤长描述、自动注册 `firefly://index/tools/<name>` resource；`auto-index-resources` 开关；`t/38` |
 
 ## 四、需要拍板的决策
 

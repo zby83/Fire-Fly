@@ -40,6 +40,9 @@ class MCP is export {
     # 是否自动注册 read_artifact / grep_artifact；关闭后信封里的路径需要自行处理
     has Bool $.artifact-tools = True;
 
+    # 是否自动为声明了 full-description 的工具注册 firefly://index/tools/<name> resource
+    has Bool $.auto-index-resources = True;
+
     # 单 server 工具数量硬约束；默认 8（设计文档 P3），0 表示不限制。
     # 计法：用户工具 + artifact 自动工具；artifact-tools => True 时预留 2 个槽位。
     has Int $.tool-max = 8;
@@ -47,7 +50,8 @@ class MCP is export {
     my @SUPPORTED = <2025-06-18 2025-03-26 2024-11-05>;
 
     method tool(Str:D $name, Str:D $description, %input-schema, &handler,
-                Hash :$output-schema, Bool :$skip-check = False --> Nil) {
+                Hash :$output-schema, Bool :$skip-check = False,
+                Str :$full-description = '' --> Nil) {
         die "duplicate MCP tool '$name'" if %!tool-handlers{$name}:exists;
 
         # P3：工具数量硬约束——注册时就预检，尽早让用户看到。
@@ -70,6 +74,8 @@ class MCP is export {
             inputSchema => %input-schema,
         );
         %t<outputSchema> = $output-schema if $output-schema.defined;
+        # P2：完整描述（散文 + 示例），不在 tools/list 里返回，改由 resource 按需披露
+        %t<fullDescription> = $full-description if $full-description.chars;
         @!tools.push: %t;
     }
 
@@ -109,10 +115,32 @@ class MCP is export {
                 ~ "；建议拆分为独立 server 或调大 tool-max（0 表示不限制）";
         }
 
+        # P2：为声明了 full-description 的工具自动注册 firefly://index/tools/<name> resource
+        # 让模型按需取完整描述，避免 tools/list 被长描述撑大
+        if $!auto-index-resources {
+            for @!tools.grep(*<fullDescription>:exists) -> %t {
+                my Str $uri = "firefly://index/tools/{%t<name>}";
+                next if %!resource-handlers{$uri}:exists;
+                $self.resource($uri, "工具说明：{%t<name>}",
+                    -> $unused {
+                        my %entry = %t;
+                        %entry<inputSchema>:delete;   # resource 只放描述，inputSchema 在 tools/list 里已有
+                        %entry<outputSchema>:delete if %entry<outputSchema>:exists;
+                        to-json(%entry, :!pretty);
+                    },
+                    mime-type => 'application/json',
+                    description => "{%t<name>} 完整说明与示例");
+            }
+        }
+
         $rpc.register('initialize', -> $params, $ctx { $self!initialize($params) });
         $rpc.register('notifications/initialized', -> $params, $ctx { Nil });
         $rpc.register('ping', -> $params, $ctx { %() });
-        $rpc.register('tools/list', -> $params, $ctx { %( tools => @!tools.Array ) });
+        $rpc.register('tools/list', -> $params, $ctx {
+            # P2：只返回短描述（description），完整描述（fullDescription）改由 resource 按需披露
+            my @public-tools = @!tools.map: { my %copy = $_; %copy<fullDescription>:delete; %copy };
+            %( tools => @public-tools.Array );
+        });
         $rpc.register('tools/call', -> $params, $ctx { $self!tools-call($params, $ctx) });
         $rpc.register('resources/list', -> $params, $ctx { %( resources => @!resources.Array ) });
         $rpc.register('resources/read', -> $params, $ctx { $self!resources-read($params) });
