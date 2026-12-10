@@ -63,12 +63,14 @@ subtest '非空目录保护与 --force' => {
     is $out.add('keep.txt').slurp, 'keep', '保留非模板文件';
 };
 
-# zef 在测试阶段把依赖放进暂存仓库，仅通过 -I 注入当前进程；派生进程不会继承。
-# 这里把当前仓库链（FileSystem / Installation）序列化进 RAKULIB 传给子进程，
-# 保证全新机器上依赖尚未安装、仅存在于暂存仓库时也能编译生成的工程。
+# zef 在测试阶段把依赖放进暂存仓库（CompUnit::Repository::Staging），仅通过 -I
+# 注入当前进程；派生进程不会继承。这里把当前仓库链（FileSystem / Installation /
+# Staging）序列化进 RAKULIB 传给子进程，保证全新机器上依赖尚未安装、仅存在于暂存
+# 仓库时也能编译生成的工程。
 my @child-lib = $*REPO.repo-chain
     .grep({ .^name eq 'CompUnit::Repository::FileSystem'
-         || .^name eq 'CompUnit::Repository::Installation' })
+         || .^name eq 'CompUnit::Repository::Installation'
+         || .^name eq 'CompUnit::Repository::Staging' })
     .map({ try { .path-spec } })
     .grep(*.defined)
     .unique;

@@ -89,6 +89,8 @@
 | v1.13.0 | 已完成：签名 Cookie、CSRF 与内容协商（2026-12-09） | `FireFly::Cookie`（HMAC-SHA256、名称参与签名、常量时间比较）、`Context.set-signed-cookie` / `signed-cookie`；`FireFly::Middleware::CSRF`（签名双提交、安全方法轮换、路径豁免、403 problem+json）；`Context.preferred-type` / `accepts-type` / `respond`（q 值、通配、`Vary: Accept`）；`t/33`、`t/34` |
 | v1.14.0 | 已完成：GraphQL 改为可选依赖（2026-12-09） | `GraphQL` 移出 `depends`；`FireFly::GraphQL` 运行时懒加载、去编译期类型引用；未安装时 `t/28` 自动跳过、示例跳过端点；`zef install .` 不再编译 GraphQL |
 | v1.14.1 | 已完成：修复全新机器安装失败（2026-12-10） | `t/23-generate` 向派生的 `raku` 子进程传递仓库链（`RAKULIB`），修复依赖仅在 zef 暂存仓库时生成工程无法编译 |
+| v1.15.0 | 已完成：MCP stdio 传输（2026-12-10） | `FireFly::MCP::Stdio`、`bin/firefly-mcp`、`examples/demo-server.raku`；`t/35-mcp-stdio`、`t/verify-stdio.raku` |
+| v1.15.1 | 已完成：修复暂存仓库未传递（2026-12-10） | 仓库链序列化补充 `CompUnit::Repository::Staging`；全新 Debian 13 上 `zef install .` 实测通过 |
 
 ## 四、需要拍板的决策
 
