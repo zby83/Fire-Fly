@@ -63,22 +63,35 @@ subtest '非空目录保护与 --force' => {
     is $out.add('keep.txt').slurp, 'keep', '保留非模板文件';
 };
 
+# zef 在测试阶段把依赖放进暂存仓库，仅通过 -I 注入当前进程；派生进程不会继承。
+# 这里把当前仓库链（FileSystem / Installation）序列化进 RAKULIB 传给子进程，
+# 保证全新机器上依赖尚未安装、仅存在于暂存仓库时也能编译生成的工程。
+my @child-lib = $*REPO.repo-chain
+    .grep({ .^name eq 'CompUnit::Repository::FileSystem'
+         || .^name eq 'CompUnit::Repository::Installation' })
+    .map({ try { .path-spec } })
+    .grep(*.defined)
+    .unique;
+my %child-env = %*ENV;
+%child-env<RAKULIB> = (@child-lib,
+    (%*ENV<RAKULIB> // '').split(',')).flat.grep(*.so).unique.join(',');
+
 subtest '生成项目可编译并通过自带测试' => {
     my $dir = generate-app('CompileApp', into => $tmp);
     my $app-lib = $dir.add('lib').absolute;
 
     my $mod = run $*EXECUTABLE, "-I{$repo-lib}", "-I{$app-lib}", '-c',
-        $dir.add('lib/CompileApp.rakumod').absolute, :out, :err;
+        $dir.add('lib/CompileApp.rakumod').absolute, :out, :err, :env(%child-env);
     is $mod.exitcode, 0, '应用模块编译通过';
     diag $mod.err.slurp if $mod.exitcode != 0;
 
     my $script = run $*EXECUTABLE, "-I{$repo-lib}", '-c',
-        $dir.add('bin/compileapp').absolute, :out, :err;
+        $dir.add('bin/compileapp').absolute, :out, :err, :env(%child-env);
     is $script.exitcode, 0, '启动脚本编译通过';
     diag $script.err.slurp if $script.exitcode != 0;
 
     my $test = run $*EXECUTABLE, "-I{$repo-lib}",
-        $dir.add('t/01-basic.rakutest').absolute, :out, :err;
+        $dir.add('t/01-basic.rakutest').absolute, :out, :err, :env(%child-env);
     is $test.exitcode, 0, '生成的测试通过';
     diag $test.out.slurp if $test.exitcode != 0;
     diag $test.err.slurp if $test.exitcode != 0;

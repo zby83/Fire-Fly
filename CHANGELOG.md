@@ -2,6 +2,16 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.14.1 — 修复全新机器安装时的测试失败
+
+### 修复
+
+- `t/23-generate` 在派生 `raku` 子进程时，把当前仓库链（FileSystem / Installation）序列化进 `RAKULIB` 传递，修复全新机器上依赖尚未安装、仅存在于 zef 暂存仓库时，生成工程无法编译的问题（`Could not find Digest::SHA256::Native`）。
+
+### 兼容性
+
+- 仅测试改动，运行时与公开 API 不变。
+
 ## v1.14.0 — GraphQL 改为可选依赖
 
 ### 变更
