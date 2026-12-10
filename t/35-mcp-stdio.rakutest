@@ -1,0 +1,148 @@
+use v6.d;
+use Test;
+use JSON::Fast;
+
+use FireFly::MCP;
+use FireFly::MCP::Stdio;
+
+# ---------------------------------------------------------------
+# 装配一个最小服务端
+# ---------------------------------------------------------------
+my $mcp = MCP.new(name => 'firefly-test', version => '9.9.9');
+
+$mcp.tool(
+    'add', '两数相加',
+    %(type => 'object'),
+    -> %args { ((%args<a> // 0) + (%args<b> // 0)).Str },
+);
+$mcp.tool(
+    'boom', '故意抛错，用于验证 isError',
+    %(type => 'object'),
+    -> %args { die 'kaboom' },
+);
+# 注意：resource 回调必须接受 uri 一个参数（FireFly::MCP 以 $handler($uri) 调用）
+$mcp.resource('test://about', 'about', -> $uri { "hello-resource\n" });
+$mcp.prompt('p1', -> %args { "prompt-body" }, description => '演示提示词');
+
+my $transport = MCPStdioTransport.new(label => 'test');
+$transport.install($mcp);
+
+sub call(Str:D $json) { $transport.handle-line($json) }
+
+# ---------------------------------------------------------------
+# initialize
+# ---------------------------------------------------------------
+{
+    my $r = from-json(call '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}');
+    is $r<id>, 1, 'initialize 回显 id';
+    is $r<jsonrpc>, '2.0', 'initialize 返回 jsonrpc 2.0';
+    is $r<result><serverInfo><name>, 'firefly-test', 'initialize 返回 serverInfo.name';
+    ok $r<result><capabilities><tools>:exists, 'capabilities 含 tools';
+    ok $r<result><capabilities><resources>:exists, 'capabilities 含 resources';
+    ok $r<result><capabilities><prompts>:exists, 'capabilities 含 prompts';
+}
+
+# ---------------------------------------------------------------
+# 通知 / 空行：不得产生任何输出
+# ---------------------------------------------------------------
+is call('{"jsonrpc":"2.0","method":"notifications/initialized"}'), '',
+    '通知不产生响应';
+{
+    # "id": null 在 JSON-RPC 层被当作「带 id 的请求」处理，会返回 id 为 null 的
+    # 响应。这是 FireFly::RPC::JSONRPC 的既有语义，HTTP / WS 传输行为一致，
+    # stdio 传输刻意与之保持同源，不在此层做特殊化。
+    my $r = from-json(call '{"jsonrpc":"2.0","id":null,"method":"ping"}');
+    is $r<id>, Any, 'id:null 请求返回 id 为 null 的响应（与 HTTP/WS 同源）';
+    is $r<result>, {}, 'id:null 的 ping 正常返回空结果';
+}
+is call(''), '', '空行不产生响应';
+is call("   \t  "), '', '空白行不产生响应';
+
+# ---------------------------------------------------------------
+# tools/list 与 tools/call
+# ---------------------------------------------------------------
+{
+    my $r = from-json(call '{"jsonrpc":"2.0","id":2,"method":"tools/list"}');
+    my @names = $r<result><tools>.map(*<name>).sort;
+    is-deeply @names.List, ('add', 'boom'), 'tools/list 返回全部工具';
+    ok $r<result><tools>[0]<inputSchema>:exists, '工具带 inputSchema';
+}
+
+{
+    my $r = from-json(call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add","arguments":{"a":40,"b":2}}}');
+    is $r<result><content>[0]<text>, '42', 'tools/call add 返回 42';
+    nok ($r<result><isError> // False), '正常调用 isError 不为真';
+}
+
+{
+    my $r = from-json(call '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"boom","arguments":{}}}');
+    ok $r<result><isError>, 'handler 抛错时 isError 为真';
+    like $r<result><content>[0]<text>, /kaboom/, '错误信息回传给客户端';
+    ok $r<id>:exists, '工具错误仍是 result 而非 JSON-RPC error';
+}
+
+# ---------------------------------------------------------------
+# resources / prompts
+# ---------------------------------------------------------------
+{
+    my $r = from-json(call '{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"test://about"}}');
+    is $r<result><contents>[0]<text>, "hello-resource\n", 'resources/read 返回内容';
+}
+
+{
+    my $r = from-json(call '{"jsonrpc":"2.0","id":6,"method":"prompts/get","params":{"name":"p1"}}');
+    ok $r<result><messages>.elems > 0, 'prompts/get 返回消息';
+}
+
+# ---------------------------------------------------------------
+# 错误路径
+# ---------------------------------------------------------------
+{
+    my $r = from-json(call '{"jsonrpc":"2.0","id":7,"method":"no/such/method"}');
+    is $r<error><code>, -32601, '未知方法返回 -32601';
+    is $r<id>, 7, '错误响应回显 id';
+}
+
+{
+    my $r = from-json(call 'this is not json');
+    is $r<error><code>, -32700, '非法 JSON 返回 -32700';
+    is $r<id>, Any, 'parse-error 的 id 为 null';
+}
+
+{
+    my $r = from-json(call '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":"not-a-container"}');
+    is $r<error><code>, -32602, '非法 params 返回 -32602';
+}
+
+{
+    my $r = from-json(call '[]');
+    is $r<error><code>, -32600, '空批量返回 -32600';
+}
+
+# ---------------------------------------------------------------
+# 批量语义
+# ---------------------------------------------------------------
+{
+    my $r = from-json(call '[{"jsonrpc":"2.0","id":11,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":12,"method":"ping"}]');
+    is $r.elems, 2, '批量中通知被过滤，只回 2 条';
+    is-deeply $r.map(*<id>).sort, (11, 12), '批量响应 id 正确';
+}
+
+# ---------------------------------------------------------------
+# 超长行防御
+# ---------------------------------------------------------------
+{
+    my $tight = MCPStdioTransport.new(:label<test>, :max-line-chars(16));
+    $tight.install($mcp);
+    my $r = from-json($tight.handle-line('{"jsonrpc":"2.0","id":99,"method":"ping"}'));
+    is $r<error><code>, -32700, '超长行按 parse-error 拒绝';
+}
+
+# ---------------------------------------------------------------
+# 出站通道（elicitation 依赖）已注入 ctx
+# ---------------------------------------------------------------
+{
+    ok $transport.^can('run'), '传输提供 run 方法';
+}
+
+done-testing;

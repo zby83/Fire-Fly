@@ -1,0 +1,40 @@
+#!/usr/bin/env raku
+#| firefly-mcp —— 以 stdio 传输启动一个 FireFly MCP 服务端
+#|
+#| 用法：
+#|   raku -I<lib> bin/firefly-mcp <server-script.raku>
+#|
+#| <server-script.raku> 的最后一条表达式必须返回 FireFly::MCP 实例。
+#| 进程启动后即进入 STDIN/STDOUT 的 JSON-RPC 循环，日志全部输出到 STDERR。
+
+# 便于在仓库内直接运行：把同级的 lib/ 加入搜索路径
+# （改写自 BEGIN + @*INC：新版 Rakudo 已移除动态变量 @*INC，统一走 $*REPO）
+use lib $?FILE.IO.parent.parent.add('lib').Str;
+
+use FireFly::MCP;
+use FireFly::MCP::Stdio;
+
+my $usage = "用法: raku -I<lib> bin/firefly-mcp <server-script.raku>\n";
+
+my $script = @*ARGS[0];
+unless $script.defined && $script.chars {
+    $*ERR.say($usage);
+    exit 2;
+}
+
+my $path = $script.IO;
+unless $path.e {
+    $*ERR.say("找不到服务端定义脚本: $script");
+    exit 2;
+}
+
+my $mcp = EVALFILE($path.absolute);
+
+unless $mcp ~~ MCP {
+    $*ERR.say("服务端脚本必须返回 FireFly::MCP 实例，实际得到: {$mcp.^name}");
+    exit 2;
+}
+
+MCPStdioTransport
+    .new(label => $path.basename.subst(/\.\w+$/, '').Str)
+    .serve($mcp);

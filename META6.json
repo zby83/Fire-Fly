@@ -1,6 +1,6 @@
 {
   "name": "FireFly",
-  "version": "1.14.1",
+  "version": "1.15.0",
   "authors": ["Rakuish"],
   "auth": "zef:skyter10086",
   "license": "Artistic-2.0",
@@ -16,6 +16,7 @@
     "FireFly::App": "lib/FireFly/App.rakumod",
     "FireFly::RPC::JSONRPC": "lib/FireFly/RPC/JSONRPC.rakumod",
     "FireFly::MCP": "lib/FireFly/MCP.rakumod",
+    "FireFly::MCP::Stdio": "lib/FireFly/MCP/Stdio.rakumod",
     "FireFly::SSE": "lib/FireFly/SSE.rakumod",
     "FireFly::SSE::Broker": "lib/FireFly/SSE/Broker.rakumod",
     "FireFly::GRPC::Web": "lib/FireFly/GRPC/Web.rakumod",
@@ -39,7 +40,8 @@
     "FireFly::Shutdown": "lib/FireFly/Shutdown.rakumod"
   },
   "bin": [
-    "bin/firefly"
+    "bin/firefly",
+    "bin/firefly-mcp"
   ],
   "depends": [
     "JSON::Fast",

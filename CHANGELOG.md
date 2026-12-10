@@ -2,11 +2,29 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.15.0 — MCP stdio 传输
+
+### 新增
+
+- `FireFly::MCP::Stdio`：新增 `MCPStdioTransport`，让 `FireFly::MCP` 服务端可通过 STDIN/STDOUT 以 JSON-RPC 2.0 与本地客户端（Claude Desktop、Cursor、MCP Inspector 等）通信，补齐此前只有 HTTP / WebSocket 两种传输的缺口。
+  - 传输层只做帧收发，协议语义全部复用 `FireFly::RPC::JSONRPC`，与 HTTP / WS 传输行为一致（批量、通知过滤、`-32700` / `-32601` / `-32602` 错误码同源）。
+  - `concurrent` 默认开启（并发读 STDIN），保证 elicitation 等「服务端反向请求 → 等待客户端答复」场景不会因单线程读 STDIN 而死锁；反向请求经 `$ctx.attrs<jsonrpc-outbound>` 注入的 writer 发出。
+  - 所有日志走 STDERR，STDOUT 只输出协议行，避免污染管道。
+  - `max-line-chars` 默认 8 MiB，超长行按 `-32700` parse error 拒绝而非无限缓冲。
+- `bin/firefly-mcp`：stdio 启动入口，接收一个「最后表达式返回 `MCP` 实例」的服务端定义脚本，进程启动后即进入 JSON-RPC 循环。
+- `examples/demo-server.raku`：可直接运行的 stdio 示例服务端（工具 `add` / `echo` / `ask-name`，含 resource 与 prompt，演示 elicitation 往返）。
+- `t/35-mcp-stdio`（Test 版）与 `t/verify-stdio.raku`（零依赖版，40 项断言，含真实子进程端到端）。
+
+### 兼容性
+
+- 纯新增：既有 `MCP` / `MCPHTTPTransport` / `MCPWebSocketTransport` 的公开 API 与行为不变；不引入任何新依赖。
+- `META6.json` 登记 `FireFly::MCP::Stdio` 与 `bin/firefly-mcp`。
+
 ## v1.14.1 — 修复全新机器安装时的测试失败
 
 ### 修复
 
-- `t/23-generate` 在派生 `raku` 子进程时，把当前仓库链（FileSystem / Installation）序列化进 `RAKULIB` 传递，修复全新机器上依赖尚未安装、仅存在于 zef 暂存仓库时，生成工程无法编译的问题（`Could not find Digest::SHA256::Native`）。
+- `t/23-generate` 在派生 `raku` 子进程时，把当前仓库链（FileSystem / Installation / Staging）序列化进 `RAKULIB` 传递，修复全新机器上依赖尚未安装、仅存在于 zef 暂存仓库（`CompUnit::Repository::Staging`）时，生成工程无法编译的问题（`Could not find Digest::SHA256::Native`）。
 
 ### 兼容性
 

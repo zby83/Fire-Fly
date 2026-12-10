@@ -339,6 +339,67 @@ $ws.session-count;                 # 当前连接数
 - `origin-whitelist` / `max-message-size` 直接透传给底层 `web-socket`，语义同上。
 - `max-sessions => N`：并发会话上限，默认 0 不限制；超限时在握手前返回 `503 Too Many Sessions`，避免先建连再踢。
 
+### MCP stdio 传输（FireFly::MCP::Stdio）
+
+前面的 HTTP / WebSocket 传输面向「服务端对外提供服务」；本地客户端（Claude Desktop、Cursor、MCP Inspector 等）走的是 **stdio**：客户端拉起子进程，用 STDIN/STDOUT 跑 JSON-RPC。
+
+先写一个「最后表达式返回 `MCP` 实例」的服务端定义脚本：
+
+```raku
+# my-server.raku
+use FireFly::MCP;
+
+my $mcp = MCP.new(name => 'firefly-demo', version => '1.0.0');
+
+$mcp.tool('add', '两数相加', {
+    'a' => { type => 'number' }, 'b' => { type => 'number' },
+}, -> %args { %args<a> + %args<b> });
+
+$mcp;    # ← 必须返回 MCP 实例
+```
+
+用 `bin/firefly-mcp` 启动（脚本路径由你指定，日志全部走 STDERR）：
+
+```bash
+raku -Ilib bin/firefly-mcp my-server.raku
+```
+
+在客户端配置里登记：
+
+```json
+{
+  "mcpServers": {
+    "firefly-demo": {
+      "command": "raku",
+      "args": ["-I/path/to/fire-fly/lib", "/path/to/fire-fly/bin/firefly-mcp", "/path/to/my-server.raku"]
+    }
+  }
+}
+```
+
+也可以在自己的程序里直接嵌入，不经过 `bin/`：
+
+```raku
+use FireFly::MCP;
+use FireFly::MCP::Stdio;
+
+MCPStdioTransport.new(label => 'my-server').serve($mcp);
+```
+
+- 传输层只做帧收发，协议语义全部复用 `FireFly::RPC::JSONRPC`：批量、通知过滤、`-32700` / `-32601` / `-32602` 与 HTTP / WS 传输完全同源。
+- `concurrent => True`（默认）：并发读 STDIN，elicitation 等「服务端反向请求 → 等客户端答复」不会死锁；改 False 则串行处理。
+- `max-line-chars`：单行上限，默认 8 MiB，超长按 `-32700` parse error 拒绝。
+- `label`：STDERR 日志前缀，默认 `firefly-mcp`。
+- 反向请求（sampling / elicitation / roots）经 `$ctx.attrs<jsonrpc-outbound>` 注入的 writer 发出，与 HTTP 传输用法一致。
+- **STDOUT 是协议通道**，业务日志一律用 `note` / `$*ERR.say`，往 STDOUT 打印会破坏管道。
+
+可直接运行的示例：
+
+```bash
+raku -Ilib bin/firefly-mcp examples/demo-server.raku
+raku -Ilib t/verify-stdio.raku          # 零依赖自检，40 项断言
+```
+
 ### SSE（FireFly::SSE）
 
 ```raku
@@ -1077,6 +1138,10 @@ raku -Ilib t\28-graphql.rakutest
 raku -Ilib t\29-cluster.rakutest
 raku -Ilib t\30-bus-redis.rakutest   # 需可用的 Redis，否则自动跳过
 raku -Ilib t\31-session-redis.rakutest   # 需可用的 Redis，否则自动跳过
+raku -Ilib t\32-router-group.rakutest
+raku -Ilib t\33-csrf.rakutest
+raku -Ilib t\34-negotiation.rakutest
+raku -Ilib t\35-mcp-stdio.rakutest
 ```
 
 Linux（已在 Fedora / WSL 验证）上命令相同，路径分隔符换成 `/`：
