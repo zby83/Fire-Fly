@@ -91,6 +91,7 @@
 | v1.14.1 | 已完成：修复全新机器安装失败（2026-12-10） | `t/23-generate` 向派生的 `raku` 子进程传递仓库链（`RAKULIB`），修复依赖仅在 zef 暂存仓库时生成工程无法编译 |
 | v1.15.0 | 已完成：MCP stdio 传输（2026-12-10） | `FireFly::MCP::Stdio`、`bin/firefly-mcp`、`examples/demo-server.raku`；`t/35-mcp-stdio`、`t/verify-stdio.raku` |
 | v1.15.1 | 已完成：修复暂存仓库未传递（2026-12-10） | 仓库链序列化补充 `CompUnit::Repository::Staging`；全新 Debian 13 上 `zef install .` 实测通过 |
+| v1.16.0 | 已完成：MCP 结果 Token 预算（2026-12-10） | 大结果落盘 + 信封（`result-max-chars` / `artifact-dir` / `artifact-ttl`）、`read_artifact` / `grep_artifact`、`structuredContent` 双份计费修复；`t/36` |
 
 ## 四、需要拍板的决策
 

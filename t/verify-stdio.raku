@@ -67,7 +67,7 @@ section 'tools';
 {
     my $r = rpc('{"jsonrpc":"2.0","id":2,"method":"tools/list"}');
     my @n = $r<result><tools>.map(*<name>).sort;
-    check @n.elems == 3, 'tools/list 返回 3 个工具';
+    check @n.elems == 5, 'tools/list 返回 5 个工具（含两个 artifact 工具）';
     check (@n.grep('中文工具')).elems == 1, '中文工具名未乱码';
     check $r<result><tools>[0]<inputSchema>:exists, '工具带 inputSchema';
 

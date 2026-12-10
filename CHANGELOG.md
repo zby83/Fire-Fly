@@ -2,6 +2,23 @@
 
 本项目遵循 [SemVer](https://semver.org/)；v1.0.0 之前 `0.x` 版本的 API 仍可能调整。更早版本见 Git 标签。
 
+## v1.16.0 — MCP 结果 Token 预算
+
+### 新增
+
+- `MCP` 新增结果预算控制：`tools/call` 文本超过 `result-max-chars`（默认 4096 字符，约 1200 token）时，完整结果落盘到 `artifact-dir`，`content` 只返回信封 `%(truncated, summary, preview, artifact, total_bytes, hint)`；小结果原样返回。`result-max-chars => 0` 关闭。
+- 自动注册 `read_artifact`（分页读取）与 `grep_artifact`（字面量检索，支持 `context` / `max_matches` / `ignore_case`）；两者只允许访问落盘目录内的文件，越界返回错误。`artifact-tools => False` 可关闭。
+- `artifact-ttl`（默认 86400 秒）在每次落盘时回收过期文件。
+
+### 变更
+
+- 工具声明 `outputSchema` 时，`content[].text` 改为一句摘要，完整数据只走 `structuredContent`，消除同一份数据的双份计费；`structuredContent` 本身不变。
+- 超大结果不再返回 `structuredContent`，只回信封，避免绕过预算。
+
+### 兼容性
+
+- 纯新增与行为优化，公开 API 不变；`tools/list` 默认多出两个 artifact 工具，可用 `artifact-tools => False` 关闭。
+
 ## v1.15.1 — 修复 zef 暂存仓库未被传给子进程
 
 ### 修复

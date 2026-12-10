@@ -65,7 +65,7 @@ subtest 'ping' => {
 
 subtest 'tools/list' => {
     my $r = call(q|{"jsonrpc":"2.0","id":3,"method":"tools/list"}|);
-    is $r<result><tools>.elems, 3, '三个工具';
+    is $r<result><tools>.elems, 5, '五个工具（含两个 artifact 工具）';
     is $r<result><tools>[0]<name>, 'add', '保留注册顺序';
     is $r<result><tools>[0]<inputSchema><type>, 'object', 'inputSchema 透传';
     nok $r<result><tools>[0]<outputSchema>:exists, '未声明 outputSchema 时不出现';
@@ -199,7 +199,7 @@ subtest 'POST 携带会话正常' => {
     $transport.post($ctx);
     is $ctx.status, 200, '200';
     my $r = from-json($ctx.body);
-    is $r<result><tools>.elems, 3, '工具列表';
+    is $r<result><tools>.elems, 5, '工具列表';
 };
 
 subtest 'POST Accept 不完整 → 406' => {

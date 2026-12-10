@@ -1,0 +1,147 @@
+use Test;
+use lib 'lib';
+
+use JSON::Fast;
+use FireFly::RPC::JSONRPC;
+use FireFly::MCP;
+
+# Token 预算：大结果落盘 + 信封、artifact 读取/检索、structuredContent 双份计费修复。
+
+my IO::Path $art = $*TMPDIR.add("ff-art-{$*PID}-{(^1_000_000).pick}");
+mkdir $art;
+
+sub remove-tree(IO::Path $p) {
+    if $p.d {
+        remove-tree($_) for $p.dir;
+        $p.rmdir;
+    }
+    elsif $p.e {
+        $p.unlink;
+    }
+}
+END { remove-tree($art) if $art.e }
+
+my $rpc = JSONRPC.new;
+my $mcp = MCP.new(name => 'budget-mcp', artifact-dir => $art.absolute,
+                  result-max-chars => 1500);
+$mcp.tool('small', '小结果', { type => 'object' }, -> %args { %( ok => True ) });
+$mcp.tool('struct', '结构化结果', { type => 'object' }, -> %args { %( name => 'Ada' ) },
+    output-schema => { type => 'object' });
+$mcp.tool('rows', '多行大结果', { type => 'object' },
+    -> %args { (1..500).map({ "row $_" }).join("\n") });
+$mcp.install($rpc);
+
+sub call(Str $json --> Any) { $rpc.handle-payload($json) }
+sub call-tool(Str $name, %args = %(), Int $id = 1 --> Any) {
+    call(to-json({ jsonrpc => '2.0', id => $id, method => 'tools/call',
+                   params => { name => $name, arguments => %args } }, :!pretty));
+}
+
+subtest 'artifact 工具自动注册' => {
+    my $r = call(q|{"jsonrpc":"2.0","id":1,"method":"tools/list"}|);
+    my @names = $r<result><tools>.map(*<name>);
+    ok @names.grep({ $_ eq 'read_artifact' }), '注册 read_artifact';
+    ok @names.grep({ $_ eq 'grep_artifact' }), '注册 grep_artifact';
+    my $read = $r<result><tools>.first({ $_<name> eq 'read_artifact' });
+    ok $read<inputSchema><properties><path>:exists, 'read_artifact 保留输入 schema';
+};
+
+subtest '小结果原样返回' => {
+    my $r = call-tool('small');
+    ok !$r<result><isError>, 'isError=false';
+    is $r<result><content>[0]<text>, '{"ok":true}', '小结果不封装';
+    nok $r<result><structuredContent>:exists, '未声明 outputSchema 时无结构化结果';
+};
+
+subtest 'structuredContent 不再双份计费' => {
+    my $r = call-tool('struct');
+    is $r<result><structuredContent><name>, 'Ada', '结构化结果完整';
+    my Str $text = $r<result><content>[0]<text>;
+    like $text, /'结构化结果'/, 'text 为摘要';
+    unlike $text, /'Ada'/, 'text 不再重复结构化数据';
+};
+
+subtest '超大结果封装为信封并落盘' => {
+    my $r = call-tool('rows');
+    ok !$r<result><isError>, 'isError=false';
+    nok $r<result><structuredContent>:exists, '信封模式不返回 structuredContent';
+
+    my %env = from-json($r<result><content>[0]<text>);
+    ok %env<truncated>, 'truncated=true';
+    ok %env<artifact>.IO.f, 'artifact 文件存在';
+    is %env<artifact>.IO.absolute, %env<artifact>, 'artifact 为绝对路径';
+    ok %env<total_bytes> > 2000, 'total_bytes 记录完整大小';
+    ok %env<preview>.chars <= 500, 'preview 截断到 500 字符';
+    like %env<hint>, /read_artifact/, 'hint 指向读取工具';
+};
+
+subtest 'read_artifact 分页' => {
+    my %env = from-json(call-tool('rows')<result><content>[0]<text>);
+    my Str $path = %env<artifact>;
+
+    my $r = call-tool('read_artifact', %(path => $path, offset => 10, limit => 5), 2);
+    my %page = from-json($r<result><content>[0]<text>);
+    is %page<total_lines>, 500, '总行数';
+    is %page<lines>[0], 'row 11', '偏移按行生效';
+    is %page<lines>.elems, 5, 'limit 生效';
+    nok %page<eof>, '未到末尾';
+    is %page<next_offset>, 15, 'next_offset 正确';
+
+    my $tail = call-tool('read_artifact', %(path => $path, offset => 495, limit => 50), 3);
+    my %last = from-json($tail<result><content>[0]<text>);
+    is %last<lines>.elems, 5, '末尾不足 limit 时返回剩余行';
+    ok %last<eof>, 'eof=true';
+    nok %last<next_offset>.defined, '末尾无 next_offset';
+};
+
+subtest 'grep_artifact 检索' => {
+    my %env = from-json(call-tool('rows')<result><content>[0]<text>);
+    my Str $path = %env<artifact>;
+
+    my $r = call-tool('grep_artifact', %(path => $path, pattern => 'row 250', context => 1), 2);
+    my %g = from-json($r<result><content>[0]<text>);
+    is %g<total_matches>, 1, '字面量匹配数';
+    is %g<matches>[0]<line>, 249, '行号为 0 起';
+    is %g<matches>[0]<text>, 'row 250', '匹配行文本';
+    is %g<matches>[0]<context>.elems, 3, 'context=1 带前后各一行';
+
+    my $rx = call-tool('grep_artifact',
+        %(path => $path, pattern => 'ROW 250', ignore_case => True, max_matches => 1), 3);
+    my %g2 = from-json($rx<result><content>[0]<text>);
+    is %g2<total_matches>, 1, '忽略大小写匹配';
+    is %g2<matches>.elems, 1, 'max_matches 截断';
+    nok %g2<truncated>, '未超过上限时不标记截断';
+};
+
+subtest '路径越界被拒绝' => {
+    my $outside = $*TMPDIR.add("ff-outside-{$*PID}.txt");
+    $outside.spurt('secret');
+    LEAVE { $outside.unlink if $outside.e }
+
+    my $r = call-tool('read_artifact', %(path => $outside.absolute), 2);
+    ok $r<result><isError>, '目录外文件返回错误';
+    like $r<result><content>[0]<text>, /'artifact 目录'/, '错误信息说明范围';
+
+    my $m = call-tool('grep_artifact',
+        %(path => $art.add('nope.txt').absolute, pattern => 'x'), 3);
+    ok $m<result><isError>, '不存在的文件返回错误';
+};
+
+subtest '过期 artifact 在下次落盘时清理' => {
+    my $old = $art.add('old-artifact.txt');
+    $old.spurt('stale');
+    sleep 1.2;
+
+    my $mcp2 = MCP.new(name => 'ttl-mcp', artifact-dir => $art.absolute,
+                       result-max-chars => 10, artifact-ttl => 1);
+    $mcp2.tool('big', '大结果', { type => 'object' }, -> %args { 'y' x 100 });
+    my $rpc2 = JSONRPC.new;
+    $mcp2.install($rpc2);
+    $rpc2.handle-payload(
+        to-json({ jsonrpc => '2.0', id => 1, method => 'tools/call',
+                  params => { name => 'big', arguments => %() } }, :!pretty));
+
+    nok $old.e, '过期文件被回收';
+};
+
+done-testing;

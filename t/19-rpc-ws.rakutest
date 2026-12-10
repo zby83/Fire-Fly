@@ -142,7 +142,7 @@ subtest 'MCP initialize' => {
 subtest 'tools/list 与 tools/call' => {
     $mcp-conn.send(to-json({ jsonrpc => '2.0', id => 11, method => 'tools/list' }, :!pretty));
     my $list = recv-json($mcp-in);
-    is $list<result><tools>.elems, 2, '两个工具';
+    is $list<result><tools>.elems, 4, '四个工具（含两个 artifact 工具）';
     is $list<result><tools>[0]<name>, 'echo', '工具名';
 
     $mcp-conn.send(to-json({

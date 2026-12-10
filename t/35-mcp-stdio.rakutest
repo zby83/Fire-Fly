@@ -64,7 +64,8 @@ is call("   \t  "), '', '空白行不产生响应';
 {
     my $r = from-json(call '{"jsonrpc":"2.0","id":2,"method":"tools/list"}');
     my @names = $r<result><tools>.map(*<name>).sort;
-    is-deeply @names.List, ('add', 'boom'), 'tools/list 返回全部工具';
+    is-deeply @names.List, ('add', 'boom', 'grep_artifact', 'read_artifact'),
+        'tools/list 返回全部工具（含两个 artifact 工具）';
     ok $r<result><tools>[0]<inputSchema>:exists, '工具带 inputSchema';
 }
 

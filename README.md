@@ -299,6 +299,27 @@ $mcp.tool('ask-name', 'Ask the user for a name', %( type => 'object' ),
 - HTTP 传输经 `GET /mcp` 的 SSE 流下发 `elicitation/create`，客户端以新的 `POST /mcp`（返回 `202`）回执；WS 传输直接以文本帧往返。
 - `MCP.new(elicit-timeout => 60)` 设置默认超时（秒），`elicit(..., timeout => N)` 可覆盖；超时以 `isError: true` 结束工具调用。
 
+#### 结果 Token 预算（大结果落盘）
+
+`tools/call` 的返回体进入会话后会在后续每轮重复计费，大结果会被平方级放大。默认开启预算控制：
+
+- 单次结果超过 `result-max-chars`（默认 4096 字符，约 1200 token）时，完整文本落盘，`content` 只返回信封
+  `%(truncated, summary, preview, artifact, total_bytes, hint)`；小结果原样返回。
+- 落盘目录由 `artifact-dir` 指定（默认 `./.firefly/artifacts`），超过 `artifact-ttl`（默认 86400 秒）的文件在下次落盘时回收。
+- 自动注册两个工具（排在用户工具之后）：`read_artifact(path, offset, limit)` 分页读取、`grep_artifact(path, pattern, context, max_matches, ignore_case)` 字面量检索；两者只允许访问落盘目录内的文件。
+- 工具声明了 `outputSchema` 时，`content[].text` 只放一句摘要，完整数据仅走 `structuredContent`，避免同一份数据重复计费。
+- `MCP.new(result-max-chars => 0)` 关闭信封，`artifact-tools => False` 关闭自动注册的工具。
+
+```raku
+my $mcp = MCP.new(
+    name             => 'my-mcp',
+    result-max-chars => 4096,            # 0 表示不封装
+    artifact-dir     => '/var/lib/my-mcp/artifacts',
+    artifact-ttl     => 3600,
+);
+```
+
+
 Streamable HTTP 传输：
 
 ```raku

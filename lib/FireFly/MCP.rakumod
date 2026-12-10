@@ -26,6 +26,20 @@ class MCP is export {
     has $!completion;
     has $!rpc;
 
+    # 结果内联预算：单次 tools/call 的文本超过该字符数就封装为信封并落盘。
+    # 1 token 约 3.3 个 ASCII 字符或 1 个汉字，4096 字符约等于 1200 token。
+    # 0 表示关闭信封（不落盘，原样返回）。
+    has Int $.result-max-chars = 4096;
+
+    # artifact 落盘目录；默认放在工作目录下，避免占用系统临时目录
+    has Str $.artifact-dir = $*CWD.add('.firefly').add('artifacts').absolute;
+
+    # artifact 保留时长（秒）；<= 0 表示不清理。清理在每次落盘时顺带执行
+    has Int $.artifact-ttl = 86_400;
+
+    # 是否自动注册 read_artifact / grep_artifact；关闭后信封里的路径需要自行处理
+    has Bool $.artifact-tools = True;
+
     my @SUPPORTED = <2025-06-18 2025-03-26 2024-11-05>;
 
     method tool(Str:D $name, Str:D $description, %input-schema, &handler,
@@ -64,6 +78,9 @@ class MCP is export {
     method install(JSONRPC $rpc --> Nil) {
         my $self = self;
         $!rpc = $rpc;
+        # artifact 工具排在用户工具之后，保持既有 tools/list 顺序稳定
+        my Bool $has-read = %!tool-handlers<read_artifact>:exists;
+        self!register-artifact-tools if $!artifact-tools && !$has-read;
         $rpc.register('initialize', -> $params, $ctx { $self!initialize($params) });
         $rpc.register('notifications/initialized', -> $params, $ctx { Nil });
         $rpc.register('ping', -> $params, $ctx { %() });
@@ -134,17 +151,181 @@ class MCP is export {
             }
         }
 
-        my $text = ($result ~~ Str) ?? $result !! to-json($result, :!pretty);
-        my %out = (
+        my Str $text = ($result ~~ Str) ?? $result !! to-json($result, :!pretty);
+        my Bool $structured = !$is-error && (%meta<outputSchema>:exists)
+            && ($result ~~ Associative || $result ~~ Positional);
+
+        # 超大结果：落盘并只回信封。结构化数据同样落盘，避免 content 与
+        # structuredContent 把同一份大结果计费两次。
+        # artifact 自身的读写结果不封装，否则模型拿不到分页/检索内容。
+        my Bool $meta-tool = $name eq 'read_artifact' || $name eq 'grep_artifact';
+        if !$is-error && !$meta-tool && $!result-max-chars > 0
+                && $text.chars > $!result-max-chars {
+            my %env = self!envelope($name, $text);
+            return %(
+                content => [ %(type => 'text', text => to-json(%env, :!pretty)), ],
+                isError => False,
+            );
+        }
+
+        # 声明了 outputSchema 时结构化数据已含全部信息，text 只放一句摘要，
+        # 否则同一份数据会在上下文里出现两次。
+        if $structured {
+            return %(
+                content => [ %(type => 'text', text => "已返回结构化结果（{$text.chars} 字符）"), ],
+                isError => False,
+                structuredContent => $result,
+            );
+        }
+
+        %(
             # 注意：数组构造器会把 Hash 展开成 Pair，尾逗号用于保留单个 Hash 元素
             content => [ %(type => 'text', text => $text), ],
             isError => $is-error,
-        );
-        # 声明 outputSchema 的工具在成功时返回结构化结果
-        %out<structuredContent> = $result
-            if !$is-error && (%meta<outputSchema>:exists)
-                && ($result ~~ Associative || $result ~~ Positional);
-        %out
+        )
+    }
+
+    # ---- 结果信封与 artifact 工具（Token 预算：大结果不进上下文） ----
+
+    # 注册读/检索落盘结果的工具；描述保持简短，参数 schema 保留（调用需要）
+    method !register-artifact-tools(--> Nil) {
+        self.tool('read_artifact', '分页读取落盘结果',
+            %(
+                type => 'object',
+                properties => %(
+                    path   => %( type => 'string', description => '结果落盘的绝对路径' ),
+                    offset => %( type => 'integer', description => '起始行，0 起，默认 0' ),
+                    limit  => %( type => 'integer', description => '最多返回行数，默认 200' ),
+                ),
+                required => ['path'],
+            ),
+            -> %args { self!read-artifact(%args) });
+
+        self.tool('grep_artifact', '检索落盘结果',
+            %(
+                type => 'object',
+                properties => %(
+                    path        => %( type => 'string', description => '结果落盘的绝对路径' ),
+                    pattern     => %( type => 'string', description => '检索文本（字面量）' ),
+                    context     => %( type => 'integer', description => '每条匹配附带的上下文行数，默认 0' ),
+                    max_matches => %( type => 'integer', description => '最多匹配数，默认 50' ),
+                    ignore_case => %( type => 'boolean', description => '忽略大小写' ),
+                ),
+                required => ['path', 'pattern'],
+            ),
+            -> %args { self!grep-artifact(%args) });
+    }
+
+    # 落盘完整结果并返回信封；同时顺带清理过期 artifact
+    method !envelope(Str:D $tool, Str:D $text --> Hash) {
+        self!cleanup-artifacts;
+        my $dir = $!artifact-dir.IO;
+        $dir.mkdir unless $dir.d;
+
+        my Str $safe = $tool.subst(/<-[ \w \-]>/, '_', :g);
+        my Str $stamp = "{now.Int}-{(^1_000_000).pick.fmt('%06d')}";
+        my $file = $dir.add("{$safe}-{$stamp}.txt");
+        $file.spurt($text, :enc('utf-8'));
+
+        my Int $bytes = $file.s;
+        my Str $preview = $text.chars > 500 ?? $text.substr(0, 500) !! $text;
+        %(
+            truncated    => True,
+            summary      => "结果共 {$bytes} 字节（{$text.chars} 字符），超出内联上限 {$!result-max-chars} 字符，完整数据已落盘。",
+            preview      => $preview,
+            artifact      => $file.absolute,
+            total_bytes  => $bytes,
+            hint         => '先用 grep_artifact(path, pattern) 定位，再用 read_artifact(path, offset, limit) 分页读取，不要整文件重读。',
+        )
+    }
+
+    # 清理超过 TTL 的 artifact
+    method !cleanup-artifacts(--> Nil) {
+        return if $!artifact-ttl <= 0;
+        my $dir = $!artifact-dir.IO;
+        return unless $dir.d;
+        my $cutoff = now - $!artifact-ttl;
+        for $dir.dir.grep(*.f) -> $f {
+            try { $f.unlink if $f.modified < $cutoff }
+        }
+    }
+
+    # 校验路径必须位于 artifact 目录内（解析符号链接后再比对），返回实际文件
+    method !artifact-file(Str:D $raw, Str:D $key = 'path' --> IO::Path) {
+        die "$key 不能为空" unless $raw.trim.chars;
+        my $root = $!artifact-dir.IO.absolute;
+        my $p = IO::Path.new($raw.trim).absolute;
+        die "文件不存在：$raw" unless $p.IO.f;
+        my $real = $p.IO.resolve.absolute;
+        my Str $rel = $real.IO.relative($root);
+        die "只允许访问 artifact 目录内的文件（{$root}）"
+            if $rel.IO.is-absolute || $rel eq '..' || $rel.starts-with('../') || $rel.starts-with('..\\');
+        $real.IO
+    }
+
+    method !read-artifact(%args --> Hash) {
+        my $path = self!artifact-file((%args<path> // '').Str);
+        my Int $offset = (%args<offset> // 0).Int;
+        my Int $limit = (%args<limit> // 200).Int;
+        die 'offset 不能为负数' if $offset < 0;
+        die 'limit 必须大于 0' if $limit <= 0;
+
+        my @lines = $path.slurp(:enc('utf-8')).lines;
+        my Int $total = @lines.elems;
+        $offset = $total if $offset > $total;
+        my Int $end = min($total, $offset + $limit);
+        my @slice = $end > $offset ?? @lines[$offset ..^ $end] !! ();
+        my Bool $eof = $end >= $total;
+
+        %(
+            path        => $path.absolute,
+            total_lines => $total,
+            offset      => $offset,
+            lines       => @slice.Array,
+            next_offset => ($eof ?? Nil !! $end),
+            eof         => $eof,
+        )
+    }
+
+    method !grep-artifact(%args --> Hash) {
+        my $path = self!artifact-file((%args<path> // '').Str);
+        my Str $pattern = (%args<pattern> // '').Str;
+        die 'pattern 不能为空' unless $pattern.chars;
+        my Int $ctx-lines = (%args<context> // 0).Int;
+        my Int $max = (%args<max_matches> // 50).Int;
+        die 'context 不能为负数' if $ctx-lines < 0;
+        die 'max_matches 必须大于 0' if $max <= 0;
+
+        my Bool $ignore-case = (%args<ignore_case> // False).Bool;
+
+        my @lines = $path.slurp(:enc('utf-8')).lines;
+        my Int $total = @lines.elems;
+
+        my Str $needle = $ignore-case ?? $pattern.lc !! $pattern;
+        my @matches;
+        my Int $total-matches = 0;
+        for @lines.kv -> Int $i, Str $line {
+            my Str $hay = $ignore-case ?? $line.lc !! $line;
+            next unless $hay.contains($needle);
+            $total-matches++;
+            next if @matches.elems >= $max;
+
+            my Int $from = max(0, $i - $ctx-lines);
+            my Int $to = min($total - 1, $i + $ctx-lines);
+            my @context;
+            for $from .. $to -> Int $j {
+                @context.push: %( line => $j, text => @lines[$j] );
+            }
+            @matches.push: %( line => $i, text => $line, context => @context.Array );
+        }
+
+        %(
+            path          => $path.absolute,
+            total_lines   => $total,
+            total_matches => $total-matches,
+            matches       => @matches.Array,
+            truncated     => $total-matches > @matches.elems,
+        )
     }
 
     method !completion-complete($params) {
