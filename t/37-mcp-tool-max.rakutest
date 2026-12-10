@@ -1,0 +1,111 @@
+use Test;
+use lib 'lib';
+
+use FireFly::RPC::JSONRPC;
+use FireFly::MCP;
+
+# P3：MCP 工具数量硬约束（默认 8，0 表示不限制）
+
+sub new-mcp(Int :$tool-max = 8, Bool :$artifact-tools = True --> MCP) {
+    MCP.new(name => 'p3-test', tool-max => $tool-max, artifact-tools => $artifact-tools);
+}
+
+sub add-tools(MCP $mcp, Int $count --> Nil) {
+    for 1..$count -> Int $i {
+        $mcp.tool("t{$i}", "工具 $i", { type => 'object' }, -> %args { %( ok => $i ) });
+    }
+}
+
+sub install(MCP $mcp --> JSONRPC) {
+    my $rpc = JSONRPC.new;
+    $mcp.install($rpc);
+    $rpc
+}
+
+subtest '默认 tool-max=8，artifact-tools=True（预留 2 槽位）' => {
+    my $mcp = new-mcp();
+    # 先测试 install 前的预检：此时 artifact 还没注册，应预留 2 槽位
+    add-tools($mcp, 6);
+    my $msg;
+    try { $mcp.tool("t7", "7", { type => 'object' }, -> %a { 1 }) }
+    $msg = $!.message if defined($!);
+    ok defined($msg), 'install 前注册第 7 个用户工具时 die';
+    like $msg, /'9 > 8'/, 'install 前：7 用户 + 2 artifact 预留 = 9 > 8';
+    ok $msg.contains('artifact'), 'install 前：错误信息说明预留 artifact 槽位';
+
+    # 删掉 t7 的失败记录，再 install：6 + 2 artifact = 8 刚好
+    # （t7 没注册成功，6 个用户工具还在）
+    lives-ok { install($mcp) }, '6 用户 + 2 artifact = 8，刚好装上';
+
+    # install 后 artifact 已存在，再注册新工具：此时 artifact 已占槽位
+    # 8 个总槽位里 2 个 artifact，只剩 6 个用户槽位（已用完）
+    my $msg2;
+    try { $mcp.tool("t8", "8", { type => 'object' }, -> %a { 1 }) }
+    $msg2 = $!.message if defined($!);
+    ok defined($msg2), 'install 后注册新用户工具 die';
+    like $msg2, /'9 > 8'/, 'install 后：7 用户(含新) + 2 artifact = 9 > 8';
+    nok $msg2.contains('artifact'), 'install 后 artifact 已占槽位，不再说明预留';
+};
+
+subtest 'tool-max=5（artifact-tools=True，预留 2 槽位）' => {
+    my $mcp = new-mcp(:tool-max(5));
+    add-tools($mcp, 3);
+    lives-ok { install($mcp) }, '3 用户 + 2 artifact = 5 装上';
+
+    my $msg;
+    try { $mcp.tool("t4", "4", { type => 'object' }, -> %a { 1 }) }
+    $msg = $!.message if defined($!);
+    ok defined($msg), '预检拒绝注册第 4 个工具';
+    like $msg, /'6 > 5'/, '数字正确';
+};
+
+subtest 'artifact-tools=False，无预留槽位' => {
+    my $mcp = new-mcp(:tool-max(8), :!artifact-tools);
+    add-tools($mcp, 8);
+    lives-ok { install($mcp) }, '8 用户 + 0 artifact = 8 装上';
+
+    my $msg;
+    try { $mcp.tool("t9", "9", { type => 'object' }, -> %a { 1 }) }
+    $msg = $!.message if defined($!);
+    ok defined($msg), 'artifact-tools=False 时 9 用户触发预检';
+    like $msg, /'9 > 8'/, '无预留槽位时数字正确';
+    nok $msg.contains('artifact'), '无 artifact 时不提 artifact';
+};
+
+subtest 'tool-max=0 关闭限制' => {
+    my $mcp = new-mcp(:tool-max(0));
+    lives-ok { add-tools($mcp, 20) }, 'tool-max=0 时可注册任意数量用户工具';
+    lives-ok { install($mcp) }, 'install 也不触发检查';
+
+    my $rpc = install($mcp);
+    my $list = $rpc.handle-payload('{"jsonrpc":"2.0","id":1,"method":"tools/list"}');
+    is $list<result><tools>.elems, 22, '20 用户 + 2 artifact 全部装上';
+};
+
+subtest '边界：tool-max 刚好等于用户数 + artifact 数' => {
+    my $mcp = new-mcp(:tool-max(2));
+    lives-ok { install($mcp) }, '0 用户 + 2 artifact = 2 装上';
+
+    my $msg;
+    try { $mcp.tool("t1", "1", { type => 'object' }, -> %a { 1 }) }
+    $msg = $!.message if defined($!);
+    ok defined($msg), 'tool-max=2 时不允许任何用户工具';
+    like $msg, /'3 > 2'/, '边界数字正确';
+};
+
+subtest '拆 server 建议方向正确' => {
+    my $mcp = new-mcp(:tool-max(1));
+    my $msg;
+    try { add-tools($mcp, 1) }
+    $msg = $!.message if defined($!);
+    ok defined($msg), 'tool-max=1 时 1 用户 + 2 artifact 超限';
+    ok $msg.contains('拆分为独立 server'), '错误提示建议拆 server';
+    ok $msg.contains('tool-max'), '说明如何调大上限';
+};
+
+subtest '内部 artifact 工具注册跳过预检' => {
+    my $mcp = new-mcp(:tool-max(2));
+    lives-ok { install($mcp) }, '0 用户 + 2 artifact 装上（artifact 跳过预检）';
+};
+
+done-testing;

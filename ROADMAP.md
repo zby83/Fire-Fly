@@ -92,6 +92,7 @@
 | v1.15.0 | 已完成：MCP stdio 传输（2026-12-10） | `FireFly::MCP::Stdio`、`bin/firefly-mcp`、`examples/demo-server.raku`；`t/35-mcp-stdio`、`t/verify-stdio.raku` |
 | v1.15.1 | 已完成：修复暂存仓库未传递（2026-12-10） | 仓库链序列化补充 `CompUnit::Repository::Staging`；全新 Debian 13 上 `zef install .` 实测通过 |
 | v1.16.0 | 已完成：MCP 结果 Token 预算（2026-12-10） | 大结果落盘 + 信封（`result-max-chars` / `artifact-dir` / `artifact-ttl`）、`read_artifact` / `grep_artifact`、`structuredContent` 双份计费修复；`t/36` |
+| v1.16.1 | 已完成：MCP 工具数量硬约束（2026-12-10） | `tool-max`（默认 8，0 不限）、`.tool()` 预检 + `install()` 兜底；错误提示建议拆 server；`t/37` |
 
 ## 四、需要拍板的决策
 

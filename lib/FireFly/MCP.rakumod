@@ -40,11 +40,29 @@ class MCP is export {
     # 是否自动注册 read_artifact / grep_artifact；关闭后信封里的路径需要自行处理
     has Bool $.artifact-tools = True;
 
+    # 单 server 工具数量硬约束；默认 8（设计文档 P3），0 表示不限制。
+    # 计法：用户工具 + artifact 自动工具；artifact-tools => True 时预留 2 个槽位。
+    has Int $.tool-max = 8;
+
     my @SUPPORTED = <2025-06-18 2025-03-26 2024-11-05>;
 
     method tool(Str:D $name, Str:D $description, %input-schema, &handler,
-                Hash :$output-schema --> Nil) {
+                Hash :$output-schema, Bool :$skip-check = False --> Nil) {
         die "duplicate MCP tool '$name'" if %!tool-handlers{$name}:exists;
+
+        # P3：工具数量硬约束——注册时就预检，尽早让用户看到。
+        # 内部系统工具（artifact）跳过此检查，最终计数由 install() 兜底。
+        if !$skip-check && $!tool-max > 0 {
+            my Bool $has-artifact = %!tool-handlers<read_artifact>:exists;
+            my Int $reserved = $!artifact-tools && !$has-artifact ?? 2 !! 0;
+            my Int $total = %!tool-handlers.elems + 1 + $reserved;
+            if $total > $!tool-max {
+                my Str $extra = $reserved > 0 ?? "（含自动 artifact 工具 2 个）" !! '';
+                die "MCP tool 数量超出上限（{$total} > {$!tool-max}）：注册 '$name' 后将有 {$total} 个工具"
+                    ~ $extra ~ "；建议拆分为独立 server 或调大 tool-max（0 表示不限制）";
+            }
+        }
+
         %!tool-handlers{$name} = &handler;
         my %t = (
             name        => $name,
@@ -81,6 +99,16 @@ class MCP is export {
         # artifact 工具排在用户工具之后，保持既有 tools/list 顺序稳定
         my Bool $has-read = %!tool-handlers<read_artifact>:exists;
         self!register-artifact-tools if $!artifact-tools && !$has-read;
+
+        # P3 最终计数：所有工具（用户 + artifact）都注册完后再兜底检查一次
+        if $!tool-max > 0 && @!tools.elems > $!tool-max {
+            my Bool $added-artifact = $!artifact-tools && !$has-read;
+            my Int $user-count = @!tools.elems - ($added-artifact ?? 2 !! 0);
+            die "MCP tool 数量超出上限（{@!tools.elems} > {$!tool-max}）：当前 {$user-count} 个用户工具"
+                ~ ($added-artifact ?? " + 2 个自动 artifact 工具" !! "")
+                ~ "；建议拆分为独立 server 或调大 tool-max（0 表示不限制）";
+        }
+
         $rpc.register('initialize', -> $params, $ctx { $self!initialize($params) });
         $rpc.register('notifications/initialized', -> $params, $ctx { Nil });
         $rpc.register('ping', -> $params, $ctx { %() });
@@ -199,7 +227,7 @@ class MCP is export {
                 ),
                 required => ['path'],
             ),
-            -> %args { self!read-artifact(%args) });
+            -> %args { self!read-artifact(%args) }, :skip-check);
 
         self.tool('grep_artifact', '检索落盘结果',
             %(
@@ -213,7 +241,7 @@ class MCP is export {
                 ),
                 required => ['path', 'pattern'],
             ),
-            -> %args { self!grep-artifact(%args) });
+            -> %args { self!grep-artifact(%args) }, :skip-check);
     }
 
     # 落盘完整结果并返回信封；同时顺带清理过期 artifact
